@@ -1,5 +1,6 @@
 """Commax IoT 보일러 플랫폼"""
 import logging
+import math
 from typing import Any, Optional
 
 from homeassistant.components.climate import (
@@ -108,7 +109,8 @@ class CommaxThermostat(CoordinatorEntity, ClimateEntity):
 
         self._attr_min_temp = 5.0
         self._attr_max_temp = 40.0
-        self._attr_target_temperature_step = 0.5
+        # 보일러는 1도 단위로만 받는다. 16.5도를 보내면 16도로 들어가 반영 확인이 계속 어긋난다.
+        self._attr_target_temperature_step = 1.0
 
     @property
     def current_temperature(self) -> Optional[float]:
@@ -208,7 +210,8 @@ class CommaxThermostat(CoordinatorEntity, ClimateEntity):
             temperature,
             effective_mode,
         )
-        await self._send_command(self._setpoint_subdevice, str(temperature))
+        # 단위를 무시한 서비스 호출(22.5도 등)도 가장 가까운 정수로 보낸다 (.5는 올림).
+        await self._send_command(self._setpoint_subdevice, str(math.floor(float(temperature) + 0.5)))
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """HVAC 모드 설정"""
