@@ -302,6 +302,9 @@ class CommaxAuthManager:
         async with self._command_lock:
             if self._closed:
                 return False
+            # 잠금을 기다리는 사이 더 새로운 명령(버스 명령 포함)이 이 명령을 대신했다.
+            if self._latest_command.get(key) is not token:
+                return False
             for pending in list(self._verify_tasks):
                 if pending == key or (turning_off and pending[0] == root):
                     self._verify_tasks.pop(pending).cancel()

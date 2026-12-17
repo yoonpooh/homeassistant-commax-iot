@@ -113,11 +113,45 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
 
         async def newer_command_arrives(number, on):
-            coordinator._local_sequence["a"] += 1
+            coordinator._local_sequence[("a", "switchBinary")] += 1
             return False
 
         client.set_light = AsyncMock(side_effect=newer_command_arrives)
         self.assertTrue(await coordinator.async_set_local("a", "switchBinary", "on"))
+
+    def heater_coordinator(self):
+        heater = {
+            "rootUuid": "h",
+            "commaxDevice": "boiler",
+            "subDevice": [
+                {"subUuid": "h-mode", "sort": "thermostatMode", "type": "readWrite", "value": "heat"},
+                {"subUuid": "h-set", "sort": "thermostatSetpoint", "type": "readWrite", "value": "22"},
+            ],
+        }
+        client = Mock(control_enabled=True)
+        return make_coordinator({"h": heater}, cloud_ok=True, client=client, local_map={"h": 1}), client
+
+    async def test_setpoint_does_not_swallow_a_failing_off(self) -> None:
+        # 끄기를 버스로 기다리는 사이 온도 명령이 왔다. 다른 하위 기기라 끄기는 클라우드로 가야 한다.
+        coordinator, client = self.heater_coordinator()
+
+        async def setpoint_arrives(address, frame, target):
+            coordinator._local_sequence[("h", "thermostatSetpoint")] = 1
+            return False
+
+        client.control = AsyncMock(side_effect=setpoint_arrives)
+        self.assertFalse(await coordinator.async_set_local("h", "thermostatMode", "off"))
+
+    async def test_cloud_bound_half_degree_supersedes_pending_bus_setpoint(self) -> None:
+        # 24도를 버스로 기다리는 사이 24.5도가 클라우드로 갔다. 24도가 실패해도 클라우드로 보내면 안 된다.
+        coordinator, client = self.heater_coordinator()
+
+        async def half_degree_arrives(address, frame, target):
+            self.assertFalse(await coordinator.async_set_local("h", "thermostatSetpoint", "24.5"))
+            return False
+
+        client.control = AsyncMock(side_effect=half_degree_arrives)
+        self.assertTrue(await coordinator.async_set_local("h", "thermostatSetpoint", "24"))
 
     async def test_cloud_bound_setpoint_keeps_other_cloud_retries(self) -> None:
         heater = {

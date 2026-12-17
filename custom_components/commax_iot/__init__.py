@@ -139,12 +139,25 @@ def _start_local_client(
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """옵션 변경 시 통합을 재로드해 새 설정을 반영한다."""
+    """옵션 변경 시 통합을 재로드해 새 설정을 반영한다.
+
+    재로드가 끝나기 전에 예약된 버스 전송이 옛 설정으로 나가지 않게, 제어 허용과 켜기 금지는
+    돌고 있는 연결에 먼저 반영한다.
+    """
+    client = (hass.data.get(DOMAIN, {}).get(entry.entry_id) or {}).get("local_client")
+    if client is not None:
+        client.control_enabled = client.control_enabled and bool(entry.options.get(CONF_LOCAL_CONTROL))
+        client.protected_on = client.protected_on | frozenset(
+            int(n) for n in entry.options.get(CONF_LOCAL_PROTECTED_ON, [])
+        )
     await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """설정 항목 언로드"""
+    client = (hass.data.get(DOMAIN, {}).get(entry.entry_id) or {}).get("local_client")
+    if client is not None:
+        client.control_enabled = False
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         hass.data[DOMAIN].pop(entry.entry_id)["auth_manager"].close()
 
@@ -166,8 +179,8 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         self.local_client: LocalBusClient | None = None
         self.local_map: dict[str, int] = {}
         self.entry: ConfigEntry | None = None
-        # 기기마다 마지막 버스 명령 번호. 늦게 끝난 이전 명령이 클라우드로 넘어가지 않게 한다.
-        self._local_sequence: dict[str, int] = {}
+        # (기기, 하위 기기 종류)마다 마지막 명령 번호. 늦게 끝난 이전 명령이 클라우드로 넘어가지 않게 한다.
+        self._local_sequence: dict[tuple[str, str], int] = {}
 
     async def _async_update_data(self):
         """데이터 업데이트"""
@@ -233,21 +246,27 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         address = self._local_address(root_uuid)
         if client is None or not client.control_enabled or address is None:
             return False
+        # 같은 하위 기기의 앞선 버스 명령이 늦게 실패해 클라우드로 넘어가지 않게 순번을 올린다.
+        # 끄기는 그 기기의 모든 하위 기기 명령을 대신한다. 클라우드로 갈 명령도 순번은 올린다.
+        turning_off = value == "off"
+        for key in [k for k in self._local_sequence if k[0] == root_uuid and turning_off] + [(root_uuid, sort)]:
+            self._local_sequence[key] = self._local_sequence.get(key, 0) + 1
+        sequence = self._local_sequence[(root_uuid, sort)]
+
         is_light = address.kind is Kind.LIGHT and sort == "switchBinary"
         try:
             command = None if is_light else _local_command(address, sort, value)
         except ValueError as err:
             _LOGGER.info("버스로 처리하지 않고 클라우드로 보냅니다: %s", err)
             return False
-        if not is_light and command is None:
+        if (not is_light and command is None) or not client.connected:
             return False
 
         # 이 명령이 대신하는 클라우드 재전송이 버스로 보낸 새 값을 되돌리지 않게 한다.
-        subdevice = find_subdevice(self.data[root_uuid], sort, read_write=False)
+        subdevice = find_subdevice(self.data[root_uuid], sort)
         self.auth_manager.cancel_pending(
-            root_uuid, subdevice.get("subUuid") if subdevice else None, turning_off=value == "off"
+            root_uuid, subdevice.get("subUuid") if subdevice else None, turning_off=turning_off
         )
-        sequence = self._local_sequence[root_uuid] = self._local_sequence.get(root_uuid, 0) + 1
         try:
             if is_light:
                 # 조명 프레임은 켜기 금지 목록을 아는 set_light 가 만든다.
@@ -260,7 +279,7 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         except LocalAnomalyError as err:
             self.handle_local_anomaly(address_label(address), err)
             applied = False
-        if self._local_sequence.get(root_uuid) != sequence:
+        if self._local_sequence.get((root_uuid, sort)) != sequence:
             # 기다리는 사이 같은 기기에 새 명령이 왔다. 이 명령을 클라우드로 보내면 새 명령을 되돌린다.
             _LOGGER.info("같은 기기에 새 명령이 와서 이전 명령은 클라우드로 보내지 않습니다")
             return True

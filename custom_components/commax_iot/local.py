@@ -305,6 +305,7 @@ class LocalBusClient:
         그래서 결과를 돌려준 뒤에도 모든 기기가 한 번씩 다시 조회될 때까지 뒤에서
         지켜보고, 그동안 다음 명령은 기다린다. 이때 찾은 오동작은 `on_anomaly` 로 알린다.
         """
+        frame = bytes(frame)
         if len(frame) != 8:
             raise ValueError("제어 프레임은 8바이트 하나여야 합니다")
         if self._is_protected(frame):

@@ -67,6 +67,17 @@ class SendSlotTest(unittest.TestCase):
         self.assertEqual(monitor.slots[bytes.fromhex("100100")].queries, 0)
         self.assertNotIn(bytes.fromhex("300f00"), monitor.send_slots())
 
+    def test_control_frame_between_query_and_answer_keeps_the_answer(self) -> None:
+        # 월패드 제어 프레임이 가스 조회와 응답 사이에 끼어도 가스는 응답한 칸으로 남아야 한다.
+        monitor = BusMonitor()
+        for _ in range(3):
+            monitor.handle(frame(0x30, 0x0F))
+            monitor.handle(frame(0x10, 0x01))
+            monitor.handle(frame(0x04, 0x01, 0x04, 0x81))
+            monitor.handle(frame(0x90, 0x50, 0x50))
+        self.assertGreater(monitor.slots[bytes.fromhex("100100")].responses, 0)
+        self.assertNotIn(bytes.fromhex("300f00"), monitor.send_slots())
+
     def test_light_command_frames(self) -> None:
         self.assertEqual(light_command(7, False, frozenset()), bytes.fromhex("3107000000000038"))
         self.assertEqual(light_command(5, True, frozenset({6, 8})), bytes.fromhex("3105010000000037"))

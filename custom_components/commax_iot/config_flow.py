@@ -288,7 +288,9 @@ class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
                     self._discovered_text = _describe_discovered(result.discovered)
                     return await self.async_step_local_result()
 
-        self._control_shown = bool(self.config_entry.options.get(CONF_LOCAL_CONTROL))
+        if user_input is None:
+            # 처음 보여줄 때만 기록한다. 오류로 다시 보여줄 때 바꾸면 그사이 꺼진 것을 놓친다.
+            self._control_shown = bool(self.config_entry.options.get(CONF_LOCAL_CONTROL))
         return self.async_show_form(
             step_id="settings",
             data_schema=vol.Schema(

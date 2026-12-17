@@ -16,8 +16,9 @@ RESPONSE_BIT = 0x80
 LIGHT_COMMAND = 0x31
 HEATER_COMMAND = 0x04
 FAN_COMMAND = 0x78
-# 100ms 조회 순서와 상관없이 끼어드는 프레임. 조회 순서를 배울 때 건너뛴다.
-UNSCHEDULED_COMMANDS = frozenset({0x20, 0x47, 0x48})
+# 월패드가 100ms 마다 차례로 보내는 정기 조회 명령. 이것만으로 조회 순서와 빈 칸을 배운다.
+# 그 밖의 프레임(20, 47, 48, 24, 25, 제어 31·04·78 등)은 순서와 상관없이 끼어든다.
+POLL_COMMANDS = frozenset({0x30, 0x10, 0x0F, 0x02, 0x77, 0x76, 0x79, 0x7F, 0x7E, 0x60, 0x64})
 # 빈 칸으로 믿기 전에 그 칸과 다음 칸을 이만큼 조회한 것을 봐야 한다.
 MIN_QUERIES_FOR_SLOT = 2
 
@@ -272,17 +273,17 @@ class BusMonitor:
         self._close_unanswered(command)
         self.slots.setdefault(slot, SlotStats())
         self._pending[command] = slot
-        if command not in UNSCHEDULED_COMMANDS:
+        if command in POLL_COMMANDS:
             if self._last_slot is not None:
                 self.successors.setdefault(self._last_slot, set()).add(slot)
             self._last_slot = slot
         return None
 
     def _close_unanswered(self, command: int) -> None:
-        if command in UNSCHEDULED_COMMANDS:
+        if command not in POLL_COMMANDS:
             closing = [command] if command in self._pending else []
         else:
-            closing = [c for c in self._pending if c not in UNSCHEDULED_COMMANDS]
+            closing = [c for c in self._pending if c in POLL_COMMANDS]
         for pending in closing:
             self.slots[self._pending.pop(pending)].queries += 1
 
