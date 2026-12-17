@@ -208,35 +208,30 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         return overlay_values(device, values) if values else device
 
     def _bus_values(self, root_uuid: str) -> dict[str, str]:
-        """클라우드 값 위에 덮을 버스 값. 명령이 받아들여진 하위 기기는 그 뒤에 받은 값만."""
+        """클라우드 값 위에 덮을 버스 값. 버스 값은 실제 기기 상태라 그대로 보여준다."""
         reading = self._local_reading(root_uuid)
-        if reading is None:
-            return {}
-        values = {}
-        for sort, value in reading.values.items():
-            commanded = self._commanded_at.get((root_uuid, sort))
-            # 명령이 받아들여진 뒤 기기가 바뀔 시간 동안은 명령 값을 보여준다. 그 전 버스 값은 기기가
-            # 아직 안 바뀐 상태이고, 그사이 새로고침한 클라우드 값도 낡았을 수 있다. 둘 중 어느 쪽이
-            # 보여도 엔티티가 다음 명령(풍량 되돌리기, 켠 뒤 온도)을 이미 그 값이라며 건너뛴다.
-            if commanded is not None and not self.local_client.reading_since(
-                reading.address, commanded[0] + COMMAND_SETTLE_SECONDS
-            ):
-                values[sort] = commanded[1]
-            else:
-                values[sort] = value
-        return values
+        return dict(reading.values) if reading else {}
+
+    def recent_command(self, root_uuid: str, sort: str | None) -> str | None:
+        """이 하위 기기에 방금(COMMAND_SETTLE_SECONDS 안) 받아들여진 명령 값. 없으면 None.
+
+        표시에는 쓰지 않는다. 엔티티가 "이미 그 값" 이라며 다음 명령을 건너뛸지 판단할 때만 쓴다.
+        기기가 바뀌기 전의 버스 값이나 낡은 클라우드 값 때문에 사용자의 다음 명령을 버리지 않으려는 것이다.
+        """
+        commanded = self._commanded_at.get((root_uuid, sort)) if sort else None
+        if commanded is None or time.monotonic() - commanded[0] > COMMAND_SETTLE_SECONDS:
+            return None
+        return commanded[1]
 
     def mark_commanded(self, root_uuid: str, sort: str | None, value: str) -> None:
-        """클라우드나 버스가 이 하위 기기 명령을 받아들였다. 그 전 버스 값은 명령 값과 다르면 덮지 않는다."""
+        """클라우드나 버스가 이 하위 기기 명령을 받아들였다 (recent_command 참고)."""
         if sort:
             if value == "off":
-                # 끄기는 그 기기의 이전 명령(풍량·온도) 재시도를 취소한다. 그 값을 계속 보여주면 다시 켤 때
+                # 끄기는 그 기기의 이전 명령(풍량·온도) 재시도를 취소한다. 그 값을 계속 믿으면 다시 켤 때
                 # 이미 그 값이라며 건너뛴다.
                 for key in [k for k in self._commanded_at if k[0] == root_uuid]:
                     del self._commanded_at[key]
             self._commanded_at[(root_uuid, sort)] = (time.monotonic(), value)
-            # 다음 점검에서 버스 값이 다시 보이면 값이 전과 같아도 엔티티를 갱신하게 한다.
-            self._shown.pop(root_uuid, None)
 
     def device_available(self, root_uuid: str) -> bool:
         """클라우드 갱신이 성공했거나 버스 값이 신선하면 사용 가능하다."""

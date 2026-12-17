@@ -25,6 +25,7 @@ from .device import (
     build_device_command,
     find_subdevice,
     get_current_subdevice,
+    planned_value,
     schedule_refresh,
     build_set_command,
     update_subdevice_value,
@@ -182,6 +183,15 @@ class CommaxFan(CoordinatorEntity, FanEntity):
 
         return str(value).lower() in {DEVICE_ON, "on", "1", "true"}
 
+    def _planned(self, subdevice: Optional[dict]) -> Optional[str]:
+        """명령을 건너뛸지 판단할 값. 방금 받아들여진 명령이 있으면 그 값 (planned_value 참고)."""
+        value = planned_value(self.coordinator, self._root_uuid, subdevice)
+        return None if value is None else str(value)
+
+    def _planned_on(self) -> bool:
+        value = self._planned(self._switch_subdevice)
+        return value is not None and value.lower() in {DEVICE_ON, "on", "1", "true"}
+
     def _get_current_mode(self) -> Optional[str]:
         """현재 모드 반환"""
         value = self._get_subdevice_value(self._mode_subdevice)
@@ -257,7 +267,7 @@ class CommaxFan(CoordinatorEntity, FanEntity):
                     self._nickname,
                 )
 
-            if target_mode != self._get_current_mode():
+            if target_mode != self._planned(self._mode_subdevice):
                 payloads.append(build_set_command(self._mode_subdevice, target_mode))
 
         if self._speed_subdevice and self._speed_options:
@@ -266,7 +276,7 @@ class CommaxFan(CoordinatorEntity, FanEntity):
                 target_speed = self._percentage_to_speed(percentage)
             if (
                 target_speed
-                and target_speed != self._get_current_speed()
+                and target_speed != self._planned(self._speed_subdevice)
             ):
                 payloads.append(build_set_command(self._speed_subdevice, target_speed))
 
@@ -304,7 +314,7 @@ class CommaxFan(CoordinatorEntity, FanEntity):
             )
             return
 
-        if target_speed == self._get_current_speed() and self.is_on:
+        if target_speed == self._planned(self._speed_subdevice) and self._planned_on():
             _LOGGER.debug(
                 "이미 동일한 환기 속도(%s)입니다: %s",
                 target_speed,
@@ -313,7 +323,7 @@ class CommaxFan(CoordinatorEntity, FanEntity):
             return
 
         payloads = []
-        if not self.is_on:
+        if not self._planned_on():
             payloads.append(build_set_command(self._switch_subdevice, DEVICE_ON))
             if self._mode_subdevice:
                 payloads.append(build_set_command(self._mode_subdevice, FAN_DEFAULT_MODE))
@@ -339,10 +349,10 @@ class CommaxFan(CoordinatorEntity, FanEntity):
             return
 
         payloads = []
-        if not self.is_on:
+        if not self._planned_on():
             payloads.append(build_set_command(self._switch_subdevice, DEVICE_ON))
 
-        if self._get_current_mode() != FAN_DEFAULT_MODE:
+        if self._planned(self._mode_subdevice) != FAN_DEFAULT_MODE:
             payloads.append(build_set_command(self._mode_subdevice, FAN_DEFAULT_MODE))
 
         if payloads:

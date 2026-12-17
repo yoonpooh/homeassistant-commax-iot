@@ -67,6 +67,17 @@ def update_subdevice_value(coordinator, root_uuid: str, sub_uuid: Optional[str],
     return True
 
 
+def planned_value(coordinator, root_uuid: str, subdevice: Optional[dict]) -> Optional[str]:
+    """건너뛰기 판단용 값. 방금 받아들여진 명령이 있으면 그 값, 없으면 지금 보이는 값."""
+    if not subdevice:
+        return None
+    recent = coordinator.recent_command(root_uuid, subdevice.get("sort"))
+    if recent is not None:
+        return recent
+    current = get_current_subdevice(coordinator, root_uuid, subdevice.get("subUuid"))
+    return (subdevice if current is None else current).get("value")
+
+
 def build_set_command(subdevice: dict, value: str) -> dict:
     return {
         "value": value,

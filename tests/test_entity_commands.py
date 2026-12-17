@@ -29,12 +29,15 @@ class EntityCommandTest(unittest.IsolatedAsyncioTestCase):
             "rootDevice": "switch",
             "subDevice": list(subdevices),
         }
+        recent = {}
         coordinator = Mock(
             get_device_by_uuid=Mock(return_value=device),
             async_request_refresh=AsyncMock(),
             bus_backup=Mock(return_value=None),
             data={"room-1": device},
             last_update_success=True,
+            mark_commanded=lambda root, sort, value: recent.__setitem__(sort, value),
+            recent_command=lambda root, sort: recent.get(sort),
         )
         auth = Mock(send_device_command=AsyncMock(return_value=accepted))
         entity = entity_class(coordinator, auth, device)
@@ -101,3 +104,27 @@ class EntityCommandTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(entity.hvac_mode, "off")
         self.assertEqual(entity.target_temperature, 22.5)
+
+    async def test_fan_speed_back_is_sent_while_the_device_still_shows_the_old_speed(self):
+        # 강풍이 받아들여졌지만 기기(버스)는 아직 약풍이다. 약풍으로 되돌리는 명령을 건너뛰면 안 된다.
+        entity, send = self.make_entity(
+            CommaxFan,
+            subdevice("switchBinary", "on"),
+            subdevice("fanSpeed", "low", subOption=["low", "high"]),
+        )
+        await entity.async_set_percentage(100)
+        entity.coordinator.data["room-1"]["subDevice"][1]["value"] = "low"
+        self.assertEqual(entity.percentage, 50)  # 보이는 값은 실제 값 그대로
+        await entity.async_set_percentage(50)
+        self.assert_commands(send, ("fanSpeed", "high"), ("fanSpeed", "low"))
+
+    async def test_thermostat_setpoint_after_an_accepted_heat_is_sent(self):
+        entity, send = self.make_entity(
+            CommaxThermostat,
+            subdevice("thermostatMode", "off"),
+            subdevice("thermostatSetpoint", "20"),
+        )
+        await entity.async_set_hvac_mode("heat")
+        entity.coordinator.data["room-1"]["subDevice"][0]["value"] = "off"  # 버스는 아직 꺼짐
+        await entity.async_set_temperature(temperature=24)
+        self.assert_commands(send, ("thermostatMode", "heat"), ("thermostatSetpoint", "24"))

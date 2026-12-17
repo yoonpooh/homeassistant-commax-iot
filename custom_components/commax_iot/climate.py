@@ -25,6 +25,7 @@ from .const import (
 from .device import (
     build_device_command,
     get_current_subdevice,
+    planned_value,
     schedule_refresh,
     build_set_command,
     update_subdevice_value,
@@ -134,6 +135,11 @@ class CommaxThermostat(CoordinatorEntity, ClimateEntity):
         except (ValueError, TypeError):
             return None
 
+    def _planned_hvac_mode(self) -> HVACMode:
+        """명령을 건너뛸지 판단할 모드. 방금 받아들여진 모드 명령이 있으면 그 값 (planned_value 참고)."""
+        value = planned_value(self.coordinator, self._root_uuid, self._mode_subdevice)
+        return HVACMode.HEAT if str(value or "").lower() == "heat" else HVACMode.OFF
+
     @property
     def hvac_mode(self) -> HVACMode:
         """현재 HVAC 모드 반환"""
@@ -188,7 +194,7 @@ class CommaxThermostat(CoordinatorEntity, ClimateEntity):
         if temperature is None or not self._setpoint_subdevice:
             return
 
-        effective_mode = normalized_mode or self.hvac_mode
+        effective_mode = normalized_mode or self._planned_hvac_mode()
         if effective_mode == HVACMode.OFF:
             _LOGGER.debug(
                 "보일러 %s: 현재 HVAC 모드가 OFF라 온도 명령을 생략합니다",
