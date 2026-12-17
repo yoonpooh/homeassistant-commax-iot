@@ -219,6 +219,25 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         seen[0] = time.monotonic() + 16  # 기기가 바뀔 시간이 지나도 꺼짐이면 그게 실제 상태다
         self.assertEqual(coordinator.get_device_by_uuid("a")["subDevice"][0]["value"], "off")
 
+    def test_accepted_off_drops_the_shown_values_of_earlier_commands(self) -> None:
+        heater = {
+            "rootUuid": "h",
+            "nickname": "보일러01",
+            "subDevice": [
+                {"subUuid": "h-mode", "sort": "thermostatMode", "type": "readWrite", "value": "heat"},
+                {"subUuid": "h-set", "sort": "thermostatSetpoint", "type": "readWrite", "value": "22"},
+            ],
+        }
+        client = FakeClient({})
+        client.fresh_reading = lambda address: BusReading(address, {"thermostatMode": "heat", "thermostatSetpoint": "22"})
+        client.reading_since = lambda address, since: None
+        coordinator = make_coordinator({"h": heater}, cloud_ok=True, client=client, local_map={"h": 1})
+        update_subdevice_value(coordinator, "h", "h-set", "26")  # 수락됐지만 반영 안 됨
+        self.assertEqual(coordinator.get_device_by_uuid("h")["subDevice"][1]["value"], "26")
+        update_subdevice_value(coordinator, "h", "h-mode", "off")
+        heater["subDevice"][1]["value"] = "22"
+        self.assertEqual(coordinator.get_device_by_uuid("h")["subDevice"][1]["value"], "22")
+
     def test_no_bus_backup_without_a_recent_bus_value(self) -> None:
         devices = {"a": light("a", "전등01", "off")}
         client = Mock(control_enabled=True, connected=True, protected_on=frozenset(), fresh_reading=Mock(return_value=None))

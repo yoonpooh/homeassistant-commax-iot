@@ -229,6 +229,11 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
     def mark_commanded(self, root_uuid: str, sort: str | None, value: str) -> None:
         """클라우드나 버스가 이 하위 기기 명령을 받아들였다. 그 전 버스 값은 명령 값과 다르면 덮지 않는다."""
         if sort:
+            if value == "off":
+                # 끄기는 그 기기의 이전 명령(풍량·온도) 재시도를 취소한다. 그 값을 계속 보여주면 다시 켤 때
+                # 이미 그 값이라며 건너뛴다.
+                for key in [k for k in self._commanded_at if k[0] == root_uuid]:
+                    del self._commanded_at[key]
             self._commanded_at[(root_uuid, sort)] = (time.monotonic(), value)
             # 다음 점검에서 버스 값이 다시 보이면 값이 전과 같아도 엔티티를 갱신하게 한다.
             self._shown.pop(root_uuid, None)
