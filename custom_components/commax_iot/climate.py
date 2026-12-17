@@ -239,6 +239,7 @@ class CommaxThermostat(CoordinatorEntity, ClimateEntity):
 
     async def _send_command(self, subdevice: dict, value: str) -> None:
         """클라우드로 보낸다. 클라우드가 처리하지 못하면 버스로 보낸다."""
+        backup = self.coordinator.bus_backup(self._root_uuid, subdevice.get("sort"), value)
         current_device = self.coordinator.get_device_by_uuid(self._root_uuid)
         if not current_device:
             _LOGGER.warning("보일러 %s: 코디네이터에서 디바이스 데이터를 찾을 수 없음", self._nickname)
@@ -250,9 +251,7 @@ class CommaxThermostat(CoordinatorEntity, ClimateEntity):
         _LOGGER.debug("보일러 %s: API 명령 전송 - device_data: %s", self._nickname, device_data)
         success = await self._auth_manager.send_device_command(
             device_data,
-            fallback=lambda: self.coordinator.async_set_local(
-                self._root_uuid, subdevice.get("sort"), value
-            ),
+            backup=backup,
         )
 
         if success:

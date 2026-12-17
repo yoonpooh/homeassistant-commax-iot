@@ -11,8 +11,18 @@ from tests.ha_stubs import install_homeassistant_stubs
 install_homeassistant_stubs()
 
 from custom_components.commax_iot import auth, fan, switch  # noqa: E402
+from custom_components.commax_iot.auth import BusBackup  # noqa: E402
 from custom_components.commax_iot.const import COMMAND_URL  # noqa: E402
-from tests.test_command_retry import SUB, FakeCommax, _Response, _command, _settle, _switch  # noqa: E402
+from tests.test_command_retry import (  # noqa: E402
+    ROOT,
+    SUB,
+    FakeCommax,
+    _Response,
+    _command,
+    _settle,
+    _switch,
+)
+from tests.test_local_overlay import light, make_coordinator  # noqa: E402
 
 
 class RejectingCommax(FakeCommax):
@@ -29,11 +39,56 @@ class RejectingCommax(FakeCommax):
         return _Response({"resultCode": "E9999"}, asyncio.Event() if self.hang else None)
 
 
+class FlakyCommax(FakeCommax):
+    """처음 reject 번은 명령을 거절하고, 그 뒤로는 받아서 반영하는 서버."""
+
+    def __init__(self, reject: int) -> None:
+        super().__init__(ignore=0)
+        self.reject = reject
+
+    def post(self, url, json, headers=None):
+        if url == COMMAND_URL and self.reject > 0:
+            self.reject -= 1
+            self.commands.append(json["commands"]["cgpCommand"][0]["cgp"]["object"]["subDevice"][0]["value"])
+            return _Response({"resultCode": "E9999"})
+        return super().post(url, json, headers)
+
+
 class UnreadableCommax(FakeCommax):
     """명령은 받지만 기기 목록을 읽을 수 없는 서버."""
 
     def get(self, url, headers=None):
         raise auth.aiohttp.ClientError("down")
+
+
+def backup(sent: bool = True, bus_value: str | None = None) -> BusBackup:
+    return BusBackup(send=mock.AsyncMock(return_value=sent), read=lambda since: bus_value)
+
+
+class SlowBus:
+    """set_light 가 빈 칸을 기다리는 동안 붙잡혀 있는 버스. 보내기 직전에 is_current 를 다시 본다."""
+
+    def __init__(self, applied: bool = True) -> None:
+        self.control_enabled = True
+        self.connected = True
+        self.applied = applied
+        self.slot = asyncio.Event()
+        self.waiting = asyncio.Event()
+        self.written: list[bool] = []
+
+    def reading_since(self, address, since):
+        return None
+
+    def fresh_reading(self, address):
+        return None
+
+    async def set_light(self, number, on, is_current):
+        self.waiting.set()
+        await self.slot.wait()
+        if not is_current():
+            return False
+        self.written.append(on)
+        return self.applied
 
 
 class CloudFirstTest(unittest.IsolatedAsyncioTestCase):
@@ -50,104 +105,169 @@ class CloudFirstTest(unittest.IsolatedAsyncioTestCase):
     def _manager(self, server) -> auth.CommaxAuthManager:
         return auth.CommaxAuthManager("uuid", "id", "pw", server, resource_no="r")
 
+    def _wired(self, server, bus):
+        """실제 코디네이터 버스 백업을 쓰는 조명 스위치."""
+        manager = self._manager(server)
+        coordinator = make_coordinator(
+            {ROOT: light(ROOT, "전등07", "off")}, cloud_ok=True, client=bus, local_map={ROOT: 7}
+        )
+        coordinator.auth_manager = manager
+        entity = _switch(manager)
+        entity.coordinator = coordinator
+        return entity, manager
+
     async def test_applied_cloud_command_never_touches_the_bus(self) -> None:
         server = FakeCommax(ignore=0)
-        entity = _switch(self._manager(server))
+        bus = backup()
 
-        await entity.async_turn_on()
+        await self._manager(server).send_device_command(_command("on"), backup=bus)
         await _settle()
 
         self.assertEqual(server.commands, ["on"])
-        entity.coordinator.async_set_local.assert_not_awaited()
+        bus.send.assert_not_awaited()
 
-    async def test_rejected_command_goes_to_the_bus(self) -> None:
+    async def test_rejected_command_goes_to_the_bus_once(self) -> None:
         server = RejectingCommax()
-        entity = _switch(self._manager(server))
-        entity.coordinator.async_set_local.return_value = True
+        bus = backup(sent=False)
 
-        await entity.async_turn_on()
+        self.assertFalse(await self._manager(server).send_device_command(_command("on"), backup=bus))
+        await _settle()
 
-        entity.coordinator.async_set_local.assert_awaited_once_with("root-1", "switchBinary", "on")
+        self.assertEqual(server.commands, ["on"])
+        bus.send.assert_awaited_once()
 
     async def test_cloud_that_does_not_answer_goes_to_the_bus(self) -> None:
-        server = RejectingCommax(hang=True)
-        fallback = mock.AsyncMock(return_value=True)
+        bus = backup()
 
         with mock.patch.object(auth, "COMMAND_TIMEOUT", 0.01):
-            sent = await self._manager(server).send_device_command(_command("on"), fallback=fallback)
+            sent = await self._manager(RejectingCommax(hang=True)).send_device_command(
+                _command("on"), backup=bus
+            )
 
         self.assertTrue(sent)
-        fallback.assert_awaited_once()
+        bus.send.assert_awaited_once()
 
     async def test_unapplied_command_goes_to_the_bus_instead_of_a_cloud_resend(self) -> None:
         server = FakeCommax(ignore=5)
-        fallback = mock.AsyncMock(return_value=True)
+        bus = backup()
 
-        await self._manager(server).send_device_command(_command("on"), fallback=fallback)
+        await self._manager(server).send_device_command(_command("on"), backup=bus)
         await _settle()
 
         self.assertEqual(server.commands, ["on"])
-        fallback.assert_awaited_once()
-
-    async def test_cloud_resends_when_the_bus_also_fails(self) -> None:
-        server = FakeCommax(ignore=1)
-        fallback = mock.AsyncMock(return_value=False)
-
-        await self._manager(server).send_device_command(_command("on"), fallback=fallback)
-        await _settle()
-
-        self.assertEqual(server.commands, ["on", "on"])
-        self.assertEqual(server.values[SUB], "on")
-        fallback.assert_awaited_once()
+        bus.send.assert_awaited_once()
 
     async def test_unverifiable_command_goes_to_the_bus(self) -> None:
-        server = UnreadableCommax(ignore=0)
-        fallback = mock.AsyncMock(return_value=True)
+        bus = backup()
 
-        await self._manager(server).send_device_command(_command("on"), fallback=fallback)
+        await self._manager(UnreadableCommax(ignore=0)).send_device_command(_command("on"), backup=bus)
         await _settle()
 
-        fallback.assert_awaited_once()
+        bus.send.assert_awaited_once()
 
-    async def test_bus_fallback_does_not_cancel_its_own_verify_task(self) -> None:
-        # 실제 버스 명령은 cancel_pending 으로 이 기기의 확인 작업을 모두 멈춘다.
+    async def test_bus_value_beats_a_stale_cloud_value(self) -> None:
+        # 클라우드는 꺼짐에 멈춰 있지만 버스는 명령 뒤에도 켜짐을 본다. 반영되지 않은 것이다.
+        server = FakeCommax(ignore=0)
+        bus = backup(bus_value="on")
+
+        await self._manager(server).send_device_command(_command("off"), backup=bus)
+        await _settle()
+
+        bus.send.assert_awaited_once()
+
+    async def test_bus_value_confirms_what_the_cloud_has_not_caught_up_with(self) -> None:
         server = FakeCommax(ignore=5)
-        manager = self._manager(server)
-        finished = []
+        bus = backup(bus_value="on")
 
-        async def bus() -> bool:
-            manager.cancel_pending("root-1", SUB, turning_off=False)
-            await asyncio.sleep(0)
-            finished.append(True)
-            return True
-
-        await manager.send_device_command(_command("on"), fallback=bus)
+        await self._manager(server).send_device_command(_command("on"), backup=bus)
         await _settle()
 
-        self.assertEqual(finished, [True])
+        self.assertEqual(server.commands, ["on"])
+        bus.send.assert_not_awaited()
 
-    async def test_newer_command_skips_the_bus_fallback(self) -> None:
+    async def test_real_bus_failure_keeps_the_cloud_resends(self) -> None:
+        # 실제 코디네이터 백업이 버스에서 실패해도 그 명령의 클라우드 재전송은 살아 있어야 한다.
+        server = FakeCommax(ignore=5, values={SUB: "on"})
+        bus = SlowBus(applied=False)
+        bus.slot.set()
+        entity, _ = self._wired(server, bus)
+
+        await entity.async_turn_off()
+        await _settle()
+
+        self.assertEqual(bus.written, [False])
+        # 첫 전송, 재전송 2번, 늦은 재전송 1번
+        self.assertEqual(server.commands, ["off", "off", "off", "off"])
+
+    async def test_newer_cloud_command_stops_an_older_bus_send(self) -> None:
+        # 켜기를 클라우드가 거절해 버스 빈 칸을 기다리는 사이 끄기가 클라우드로 성공했다.
+        # 켜기를 버스로 쓰면 끄기를 되돌린다.
+        server = FlakyCommax(reject=1)
+        bus = SlowBus()
+        entity, _ = self._wired(server, bus)
+
+        turn_on = asyncio.create_task(entity.async_turn_on())
+        await asyncio.wait_for(bus.waiting.wait(), 1)
+        await entity.async_turn_off()
+        bus.slot.set()
+        await turn_on
+        await _settle()
+
+        self.assertEqual(bus.written, [])
+        self.assertEqual(server.commands, ["on", "off"])
+
+    async def test_close_stops_a_pending_bus_send(self) -> None:
         server = FakeCommax(ignore=5)
+        sends = []
+
+        async def bus_send() -> bool:
+            sends.append(True)
+            return False
+
         manager = self._manager(server)
-        old = mock.AsyncMock(return_value=True)
-        new = mock.AsyncMock(return_value=True)
+        await manager.send_device_command(
+            _command("on"), backup=BusBackup(send=bus_send, read=lambda since: None)
+        )
+        manager.close()
+        await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}), return_exceptions=True)
 
-        await manager.send_device_command(_command("on"), fallback=old)
-        server.ignore = 0
-        await manager.send_device_command(_command("off"), fallback=new)
-        await _settle()
+        self.assertEqual(sends, [])
+        self.assertEqual(server.commands, ["on"])
 
-        old.assert_not_awaited()
-        new.assert_not_awaited()
+    async def test_rejected_off_does_not_drop_a_queued_setpoint(self) -> None:
+        # 끄기 응답을 기다리는 사이 온도 설정이 줄을 섰다. 끄기가 버스로 넘어가도 온도는 나가야 한다.
+        server = RejectingCommax()
+        manager = self._manager(server)
+        gate = asyncio.Event()
+        original = server.post
 
-    async def test_fan_mode_has_no_bus_fallback(self) -> None:
+        def post(url, json, headers=None):
+            response = original(url, json, headers)
+            if url == COMMAND_URL and len(server.commands) == 1:
+                response._gate = gate
+            return response
+
+        server.post = post
+        off = {"rootUuid": ROOT, "nickname": "보일러", "subDevice": [{"subUuid": "mode", "value": "off"}]}
+        setpoint = {"rootUuid": ROOT, "nickname": "보일러", "subDevice": [{"subUuid": "set", "value": "24.5"}]}
+
+        first = asyncio.create_task(manager.send_device_command(off, backup=backup()))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(manager.send_device_command(setpoint))
+        await asyncio.sleep(0)
+        gate.set()
+        await asyncio.gather(first, second)
+
+        self.assertEqual(server.commands, ["off", "24.5"])
+
+    async def test_fan_mode_has_no_bus_backup(self) -> None:
         entity = fan.CommaxFan.__new__(fan.CommaxFan)
-        entity.coordinator = mock.Mock(async_set_local=mock.AsyncMock(return_value=True))
-        entity._root_uuid = "root-1"
+        entity.coordinator = mock.Mock()
+        entity._root_uuid = ROOT
 
-        self.assertIsNone(entity._bus_fallback({"sort": fan.SUBDEVICE_FAN_MODE, "value": "auto"}))
-        await entity._bus_fallback({"sort": "fanSpeed", "value": "low"})()
-        entity.coordinator.async_set_local.assert_awaited_once_with("root-1", "fanSpeed", "low")
+        self.assertIsNone(entity._bus_backup({"sort": fan.SUBDEVICE_FAN_MODE, "value": "auto"}))
+        entity._bus_backup({"sort": "fanSpeed", "value": "low"})
+        entity.coordinator.bus_backup.assert_called_once_with(ROOT, "fanSpeed", "low")
 
 
 if __name__ == "__main__":

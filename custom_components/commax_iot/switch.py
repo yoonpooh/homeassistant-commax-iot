@@ -175,9 +175,7 @@ class CommaxSwitch(CoordinatorEntity, SwitchEntity):
             ),
             extra_light_off_retry=value == DEVICE_OFF
             and self._device_data.get("commaxDevice") == DEVICE_TYPE_LIGHT,
-            fallback=lambda: self.coordinator.async_set_local(
-                self._root_uuid, SUBDEVICE_SWITCH_BINARY, value
-            ),
+            backup=self.coordinator.bus_backup(self._root_uuid, SUBDEVICE_SWITCH_BINARY, value),
         )
 
         if success:

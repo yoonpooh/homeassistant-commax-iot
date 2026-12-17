@@ -359,17 +359,19 @@ class CommaxFan(CoordinatorEntity, FanEntity):
             return
 
         success_all = True
+        # 백업은 잠금 밖에서 바로 만든다. 그래야 잠금을 기다리는 새 명령이 이전 명령의 버스 전송을 멈춘다.
+        backups = [self._bus_backup(payload) for payload in subdevice_payloads]
 
         # 켜기 묶음의 뒤쪽 명령이 나중에 온 끄기보다 늦게 나가지 않게 한다
         if self._command_lock is None:
             self._command_lock = asyncio.Lock()
         async with self._command_lock:
-            for payload in subdevice_payloads:
+            for payload, backup in zip(subdevice_payloads, backups):
                 device_data = build_device_command(self._device_data, self._nickname, payload)
 
                 _LOGGER.debug("전송할 환기 명령 데이터: %s", device_data)
                 success = await self._auth_manager.send_device_command(
-                    device_data, fallback=self._bus_fallback(payload)
+                    device_data, backup=backup
                 )
 
                 if success:
@@ -385,13 +387,11 @@ class CommaxFan(CoordinatorEntity, FanEntity):
 
         schedule_refresh(self.coordinator)
 
-    def _bus_fallback(self, payload: dict):
-        """클라우드가 처리하지 못한 전원·풍량 명령을 버스로 보내는 함수. 모드는 버스로 못 바꾼다."""
+    def _bus_backup(self, payload: dict):
+        """전원·풍량 명령의 버스 백업. 모드는 버스로 못 바꾼다."""
         if payload.get("sort") == SUBDEVICE_FAN_MODE:
             return None
-        return lambda: self.coordinator.async_set_local(
-            self._root_uuid, payload.get("sort"), payload.get("value")
-        )
+        return self.coordinator.bus_backup(self._root_uuid, payload.get("sort"), payload.get("value"))
 
     @callback
     def _handle_coordinator_update(self) -> None:

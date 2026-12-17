@@ -177,6 +177,13 @@ class LocalBusClient:
             return None
         return self.monitor.readings.get(address)
 
+    def reading_since(self, address: BusAddress, since: float) -> Optional[BusReading]:
+        """since(time.monotonic) 뒤에 월패드가 다시 조회해 받은 값만 돌려준다."""
+        seen = self.monitor.seen_at.get(address)
+        if seen is None or seen <= since:
+            return None
+        return self.monitor.readings.get(address)
+
     async def run(self) -> None:
         delay = RECONNECT_MIN
         while True:

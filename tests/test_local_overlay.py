@@ -12,7 +12,6 @@ install_homeassistant_stubs()
 
 from custom_components.commax_iot import CommaxDataUpdateCoordinator, _local_command
 from custom_components.commax_iot import _async_update_listener
-from custom_components.commax_iot.auth import CommaxAuthManager
 from custom_components.commax_iot.config_flow import CommaxIoTOptionsFlow
 from custom_components.commax_iot.local import LocalAnomalyError
 from custom_components.commax_iot.config_flow import (
@@ -100,26 +99,28 @@ class OverlayTest(unittest.TestCase):
 
 
 class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
-    async def test_bus_command_cancels_pending_cloud_retries(self) -> None:
+    async def test_bus_send_applies_a_mapped_light(self) -> None:
         devices = {"a": light("a", "전등01", "on")}
         client = Mock(control_enabled=True)
         client.set_light = AsyncMock(return_value=True)
         coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
-        self.assertTrue(await coordinator.async_set_local("a", "switchBinary", "off"))
-        coordinator.auth_manager.cancel_pending.assert_called_once_with("a", "a-sw", turning_off=True)
+        self.assertTrue(await coordinator.bus_backup("a", "switchBinary", "off").send())
+        self.assertEqual(client.set_light.await_args.args[:2], (1, False))
 
-    async def test_superseded_command_does_not_fall_back_to_cloud(self) -> None:
-        # 켜기가 버스에서 실패하는 사이 끄기가 왔다. 켜기를 클라우드로 보내면 끄기를 되돌린다.
+    async def test_superseded_bus_send_counts_as_handled(self) -> None:
+        # 켜기가 버스에서 실패하는 사이 끄기가 왔다. 켜기는 더 할 일이 없다.
         devices = {"a": light("a", "전등01", "off")}
         client = Mock(control_enabled=True)
         coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
+        on = coordinator.bus_backup("a", "switchBinary", "on")
 
-        async def newer_command_arrives(number, on, is_current):
-            coordinator._local_sequence[("a", "switchBinary")] += 1
+        async def newer_command_arrives(number, value, is_current):
+            coordinator.bus_backup("a", "switchBinary", "off")
+            self.assertFalse(is_current())
             return False
 
         client.set_light = AsyncMock(side_effect=newer_command_arrives)
-        self.assertTrue(await coordinator.async_set_local("a", "switchBinary", "on"))
+        self.assertTrue(await on.send())
 
     def heater_coordinator(self):
         heater = {
@@ -133,123 +134,58 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         client = Mock(control_enabled=True)
         return make_coordinator({"h": heater}, cloud_ok=True, client=client, local_map={"h": 1}), client
 
-    async def test_setpoint_does_not_swallow_a_failing_off(self) -> None:
-        # 끄기를 버스로 기다리는 사이 온도 명령이 왔다. 다른 하위 기기라 끄기는 클라우드로 가야 한다.
+    async def test_setpoint_does_not_supersede_an_off(self) -> None:
+        # 끄기를 버스로 기다리는 사이 온도 명령이 왔다. 다른 하위 기기라 끄기는 그대로 유효하다.
         coordinator, client = self.heater_coordinator()
+        off = coordinator.bus_backup("h", "thermostatMode", "off")
 
         async def setpoint_arrives(address, frame, target, is_current):
-            coordinator._local_sequence[("h", "thermostatSetpoint")] = 1
+            coordinator.bus_backup("h", "thermostatSetpoint", "24")
+            self.assertTrue(is_current())
             return False
 
         client.control = AsyncMock(side_effect=setpoint_arrives)
-        self.assertFalse(await coordinator.async_set_local("h", "thermostatMode", "off"))
+        self.assertFalse(await off.send())
 
-    async def test_cloud_bound_half_degree_supersedes_pending_bus_setpoint(self) -> None:
-        # 24도를 버스로 기다리는 사이 24.5도가 클라우드로 갔다. 24도가 실패해도 클라우드로 보내면 안 된다.
+    async def test_off_supersedes_a_pending_setpoint(self) -> None:
         coordinator, client = self.heater_coordinator()
+        setpoint = coordinator.bus_backup("h", "thermostatSetpoint", "24")
+        coordinator.bus_backup("h", "thermostatMode", "off")
+        client.control = AsyncMock(return_value=True)
+        self.assertTrue(await setpoint.send())
+        client.control.assert_not_awaited()
 
-        async def half_degree_arrives(address, frame, target, is_current):
-            self.assertFalse(await coordinator.async_set_local("h", "thermostatSetpoint", "24.5"))
-            return False
-
-        client.control = AsyncMock(side_effect=half_degree_arrives)
-        self.assertTrue(await coordinator.async_set_local("h", "thermostatSetpoint", "24"))
-
-    async def test_cloud_bound_setpoint_keeps_other_cloud_retries(self) -> None:
-        heater = {
-            "rootUuid": "h",
-            "commaxDevice": "boiler",
-            "subDevice": [{"subUuid": "h-set", "sort": "thermostatSetpoint", "type": "readWrite", "value": "24"}],
-        }
-        client = Mock(control_enabled=True)
-        coordinator = make_coordinator({"h": heater}, cloud_ok=True, client=client, local_map={"h": 1})
-        self.assertFalse(await coordinator.async_set_local("h", "thermostatSetpoint", "24.5"))
-        coordinator.auth_manager.cancel_pending.assert_not_called()
-
-    def test_cancel_pending_only_replaces_the_same_subdevice(self) -> None:
-        manager = CommaxAuthManager.__new__(CommaxAuthManager)
-        mode, setpoint = ("h", ("h-mode",)), ("h", ("h-set",))
-        mode_token, setpoint_token = object(), object()
-        manager._latest_command = {mode: mode_token, setpoint: setpoint_token}
-        manager._verify_tasks = {}
-        manager._replaced_by_bus = set()
-        manager._waiting = {mode_token: mode, setpoint_token: setpoint}
-        manager.cancel_pending("h", "h-set", turning_off=False)
-        self.assertIs(manager._latest_command[mode], mode_token)
-        self.assertEqual(manager._replaced_by_bus, {setpoint_token})
-        manager.cancel_pending("h", "h-set", turning_off=True)
-        self.assertEqual(manager._replaced_by_bus, {setpoint_token, mode_token})
-
-    async def test_cloud_request_replaced_by_bus_stays_dropped(self) -> None:
-        # 23.5도 클라우드 요청이 잠금을 기다리는 사이 버스로 24도를 보냈고, 이어서 클라우드 끄기가 왔다.
-        # 끄기가 표시를 덮어써도 23.5도는 나가면 안 된다.
-        manager = CommaxAuthManager.__new__(CommaxAuthManager)
-        manager._latest_command, manager._verify_tasks, manager._replaced_by_bus = {}, {}, set()
-        manager._waiting = {}
-        manager._command_lock = asyncio.Lock()
-        manager._closed = False
-        posted = []
-
-        async def post(data):
-            posted.append(data["subDevice"][0]["value"])
-            return False
-
-        manager._post_command = post
-
-        def command(sub_uuid, value):
-            return {"rootUuid": "h", "subDevice": [{"subUuid": sub_uuid, "value": value}]}
-
-        await manager._command_lock.acquire()
-        setpoint = asyncio.create_task(manager.send_device_command(command("h-set", "23.5")))
-        await asyncio.sleep(0)
-        manager.cancel_pending("h", "h-set", turning_off=False)
-        off = asyncio.create_task(manager.send_device_command(command("h-mode", "off")))
-        await asyncio.sleep(0)
-        manager._command_lock.release()
-        await asyncio.gather(setpoint, off)
-        self.assertEqual(posted, ["off"])
-        self.assertEqual((manager._replaced_by_bus, manager._waiting), (set(), {}))
-
-    async def test_every_waiting_request_is_replaced_and_cleaned_up(self) -> None:
-        # 같은 하위 기기 요청 둘(23.5, 24.5)이 기다리는 중 버스가 25도를 보냈다. 둘 다 나가면 안 된다.
-        manager = CommaxAuthManager.__new__(CommaxAuthManager)
-        manager._latest_command, manager._verify_tasks, manager._replaced_by_bus = {}, {}, set()
-        manager._waiting = {}
-        manager._command_lock = asyncio.Lock()
-        manager._closed = False
-        posted = []
-
-        async def post(data):
-            posted.append(data["subDevice"][0]["value"])
-            return False
-
-        manager._post_command = post
-        command = lambda value: {"rootUuid": "h", "subDevice": [{"subUuid": "h-set", "value": value}]}
-        await manager._command_lock.acquire()
-        first = asyncio.create_task(manager.send_device_command(command("23.5")))
-        second = asyncio.create_task(manager.send_device_command(command("24.5")))
-        cancelled = asyncio.create_task(manager.send_device_command(command("22.5")))
-        await asyncio.sleep(0)
-        manager.cancel_pending("h", "h-set", turning_off=False)
-        cancelled.cancel()
-        manager._command_lock.release()
-        await asyncio.gather(first, second, cancelled, return_exceptions=True)
-        self.assertEqual(posted, [])
-        self.assertEqual((manager._replaced_by_bus, manager._waiting), (set(), {}))
+    async def test_half_degree_setpoint_is_not_sent_on_the_bus(self) -> None:
+        coordinator, client = self.heater_coordinator()
+        client.control = AsyncMock(return_value=True)
+        self.assertFalse(await coordinator.bus_backup("h", "thermostatSetpoint", "24.5").send())
+        client.control.assert_not_awaited()
 
     async def test_command_after_control_off_still_supersedes(self) -> None:
-        # 켜기가 버스에서 기다리는 사이 제어가 꺼지고 끄기가 클라우드로 갔다. 켜기는 클라우드로 가면 안 된다.
+        # 켜기가 버스에서 기다리는 사이 제어가 꺼지고 끄기 명령이 시작됐다. 켜기는 더 할 일이 없다.
         devices = {"a": light("a", "전등01", "off")}
         client = Mock(control_enabled=True)
         coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
+        on = coordinator.bus_backup("a", "switchBinary", "on")
 
-        async def control_turned_off_then_off_requested(number, on, is_current):
+        async def control_turned_off_then_off_requested(number, value, is_current):
             client.control_enabled = False
-            self.assertFalse(await coordinator.async_set_local("a", "switchBinary", "off"))
+            self.assertFalse(await coordinator.bus_backup("a", "switchBinary", "off").send())
             return False
 
         client.set_light = AsyncMock(side_effect=control_turned_off_then_off_requested)
-        self.assertTrue(await coordinator.async_set_local("a", "switchBinary", "on"))
+        self.assertTrue(await on.send())
+
+    def test_bus_value_is_read_only_after_the_given_time(self) -> None:
+        devices = {"a": light("a", "전등01", "off")}
+        client = Mock()
+        client.reading_since = lambda address, since: (
+            BusReading(address, {"switchBinary": "on"}) if since < 10 else None
+        )
+        coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
+        backup = coordinator.bus_backup("a", "switchBinary", "off")
+        self.assertEqual(backup.read(5), "on")
+        self.assertIsNone(backup.read(10))
 
     async def test_options_change_stops_the_running_client_first(self) -> None:
         client = Mock(control_enabled=True)

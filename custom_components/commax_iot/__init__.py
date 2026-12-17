@@ -11,7 +11,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .auth import CommaxApiError, CommaxAuthManager
+from .auth import BusBackup, CommaxApiError, CommaxAuthManager
 from .const import (
     CONF_LOCAL_CONTROL,
     CONF_LOCAL_HOST,
@@ -30,7 +30,7 @@ from .const import (
     LOCAL_TRANSPORT_TCP,
     PLATFORMS,
 )
-from .device import CLOUD_KINDS, find_subdevice, overlay_values
+from .device import CLOUD_KINDS, overlay_values
 from .local import LocalAnomalyError, LocalBusClient, LocalControlError, address_label
 from .rs485 import (
     BusAddress,
@@ -235,56 +235,64 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
                 fresh = now
                 self.async_update_listeners()
 
-    async def async_set_local(self, root_uuid: str, sort: str, value: str) -> bool:
-        """맵핑된 기기의 하위 기기 값 하나를 버스로 바꾼다. 클라우드가 처리하지 못한 명령의 백업이다.
+    def bus_backup(self, root_uuid: str, sort: str, value: str) -> BusBackup:
+        """명령 하나를 시작한다. 클라우드가 처리하지 못하면 쓸 버스 백업을 돌려준다.
 
-        반영됐거나 같은 기기에 더 새 명령이 와서 이 명령이 필요 없어지면 True.
+        같은 기기의 이전 명령이 아직 버스로 갈 차례를 기다리고 있으면, 이 명령이 그 명령을
+        낡게 만든다. 끄기는 그 기기의 모든 하위 기기 명령을 낡게 만든다.
         """
-        # 같은 하위 기기의 앞선 버스 명령이 늦게 실패해 클라우드로 넘어가지 않게 순번을 올린다.
-        # 끄기는 그 기기의 모든 하위 기기 명령을 대신한다. 버스 제어가 꺼졌거나 맵핑이 없어
-        # 클라우드로 갈 명령도 새 명령이므로 순번은 항상 먼저 올린다.
         turning_off = value == "off"
         for key in [k for k in self._local_sequence if k[0] == root_uuid and turning_off] + [(root_uuid, sort)]:
             self._local_sequence[key] = self._local_sequence.get(key, 0) + 1
         sequence = self._local_sequence[(root_uuid, sort)]
 
+        def current() -> bool:
+            return self._local_sequence.get((root_uuid, sort)) == sequence
+
+        def read(since: float) -> str | None:
+            address = self._local_address(root_uuid)
+            client = self.local_client
+            reading = client.reading_since(address, since) if client and address else None
+            return reading.values.get(sort) if reading else None
+
+        return BusBackup(
+            send=lambda: self._async_send_on_bus(root_uuid, sort, value, current),
+            read=read,
+        )
+
+    async def _async_send_on_bus(self, root_uuid: str, sort: str, value: str, current) -> bool:
+        """맵핑된 기기의 하위 기기 값 하나를 버스로 바꾼다.
+
+        반영됐거나, 기다리는 사이 같은 기기에 더 새 명령이 와서 이 명령이 필요 없어지면 True.
+        """
         client = self.local_client
         address = self._local_address(root_uuid)
-        if client is None or not client.control_enabled or address is None:
-            return False
+        if client is None or not client.control_enabled or address is None or not current():
+            return not current()
 
         is_light = address.kind is Kind.LIGHT and sort == "switchBinary"
         try:
             command = None if is_light else _local_command(address, sort, value)
         except ValueError as err:
-            _LOGGER.info("버스로 처리하지 않고 클라우드로 보냅니다: %s", err)
+            _LOGGER.info("버스로 보낼 수 없는 값입니다: %s", err)
             return False
         if (not is_light and command is None) or not client.connected:
             return False
 
-        # 이 명령이 대신하는 클라우드 재전송이 버스로 보낸 새 값을 되돌리지 않게 한다.
-        subdevice = find_subdevice(self.data[root_uuid], sort)
-        self.auth_manager.cancel_pending(
-            root_uuid, subdevice.get("subUuid") if subdevice else None, turning_off=turning_off
-        )
         try:
-            def current() -> bool:
-                return self._local_sequence.get((root_uuid, sort)) == sequence
-
             if is_light:
                 # 조명 프레임은 켜기 금지 목록을 아는 set_light 가 만든다.
                 applied = await client.set_light(address.number, value == "on", current)
             else:
                 applied = await client.control(address, *command, current)
         except (LocalControlError, ProtectedDeviceError, ValueError) as err:
-            _LOGGER.info("버스로 처리하지 않고 클라우드로 보냅니다: %s", err)
+            _LOGGER.info("버스로 보내지 못했습니다: %s", err)
             applied = False
         except LocalAnomalyError as err:
             self.handle_local_anomaly(address_label(address), err)
             applied = False
-        if self._local_sequence.get((root_uuid, sort)) != sequence:
-            # 기다리는 사이 같은 기기에 새 명령이 왔다. 이 명령을 클라우드로 보내면 새 명령을 되돌린다.
-            _LOGGER.info("같은 기기에 새 명령이 와서 이전 명령은 클라우드로 보내지 않습니다")
+        if not current():
+            _LOGGER.info("같은 기기에 새 명령이 와서 이전 명령은 더 보내지 않습니다")
             return True
         if applied:
             self.async_update_listeners()
