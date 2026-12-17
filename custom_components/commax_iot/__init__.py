@@ -1,25 +1,52 @@
 """Commax IoT 통합 구성요소"""
+import asyncio
 import logging
 from datetime import timedelta
 
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .auth import CommaxApiError, CommaxAuthManager
 from .const import (
+    CONF_LOCAL_CONTROL,
+    CONF_LOCAL_HOST,
+    CONF_LOCAL_MAP,
+    CONF_LOCAL_PORT,
+    CONF_LOCAL_PROTECTED_ON,
+    CONF_LOCAL_TRANSPORT,
     CONF_MOBILE_UUID,
     CONF_RESOURCE_NO,
     CONF_UPDATE_INTERVAL,
     CONF_USER_ID,
     CONF_USER_PASS,
+    DEFAULT_LOCAL_PORT,
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
+    LOCAL_TRANSPORT_TCP,
     PLATFORMS,
+)
+from .device import CLOUD_KINDS, find_subdevice, overlay_values
+from .local import LocalAnomalyError, LocalBusClient, LocalControlError, address_label
+from .rs485 import (
+    BusAddress,
+    BusReading,
+    Kind,
+    ProtectedDeviceError,
+    fan_power_command,
+    fan_speed_command,
+    heater_power_command,
+    heater_setpoint_command,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# 버스 값의 신선함이 바뀌었는지 보는 간격
+FRESHNESS_CHECK_SECONDS = 5
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -55,14 +82,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         auth_manager,
         update_interval=_get_update_interval(entry),
     )
+    coordinator.entry = entry
+    coordinator.local_map = {
+        root_uuid: int(number)
+        for root_uuid, number in entry.options.get(CONF_LOCAL_MAP, {}).items()
+        if int(number)
+    }
+    coordinator.local_client = _start_local_client(hass, entry, coordinator)
 
-    await coordinator.async_config_entry_first_refresh()
+    # 마지막으로 받은 클라우드 기기 목록. 클라우드가 죽은 채로 재시작해도 엔티티를 만들 수 있게 한다.
+    store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.devices")
+    try:
+        await coordinator.async_config_entry_first_refresh()
+    except ConfigEntryNotReady:
+        cached = await store.async_load()
+        if not cached:
+            raise
+        _LOGGER.warning("Commax 클라우드에 연결할 수 없어 마지막으로 받은 기기 목록으로 시작합니다")
+        coordinator.async_set_updated_data(cached)
+        coordinator.last_update_success = False
+    else:
+        await store.async_save(coordinator.data)
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
 
     hass.data[DOMAIN][entry.entry_id] = {
         "coordinator": coordinator,
         "auth_manager": auth_manager,
+        "local_client": coordinator.local_client,
     }
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -70,13 +117,45 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
+def _start_local_client(
+    hass: HomeAssistant, entry: ConfigEntry, coordinator: "CommaxDataUpdateCoordinator"
+) -> LocalBusClient | None:
+    """옵션에 RS485 로컬 연결이 있으면 버스 수신을 시작한다. 언로드 때 함께 멈춘다."""
+    if entry.options.get(CONF_LOCAL_TRANSPORT) != LOCAL_TRANSPORT_TCP:
+        return None
+    client = LocalBusClient(
+        entry.options[CONF_LOCAL_HOST],
+        entry.options.get(CONF_LOCAL_PORT, DEFAULT_LOCAL_PORT),
+        on_reading=coordinator.handle_local_reading,
+    )
+    client.control_enabled = bool(entry.options.get(CONF_LOCAL_CONTROL, False))
+    client.on_anomaly = coordinator.handle_local_anomaly
+    client.protected_on = frozenset(int(n) for n in entry.options.get(CONF_LOCAL_PROTECTED_ON, []))
+    entry.async_create_background_task(hass, client.run(), f"{DOMAIN}_local_bus")
+    entry.async_create_background_task(
+        hass, coordinator.async_watch_local_freshness(), f"{DOMAIN}_local_freshness"
+    )
+    return client
+
+
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """옵션 변경 시 통합을 재로드해 새 설정을 반영한다."""
+    """옵션 변경 시 통합을 재로드해 새 설정을 반영한다.
+
+    재로드가 끝나기 전에 예약된 버스 전송이 옛 설정으로 나가지 않게, 제어 허용과 켜기 금지는
+    돌고 있는 연결에 먼저 반영한다.
+    """
+    client = (hass.data.get(DOMAIN, {}).get(entry.entry_id) or {}).get("local_client")
+    if client is not None:
+        # 연결, 맵핑, 보호 목록 중 무엇이 바뀌었든 옛 연결로는 더 보내지 않는다. 새 연결이 새 설정으로 켠다.
+        client.control_enabled = False
     await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """설정 항목 언로드"""
+    client = (hass.data.get(DOMAIN, {}).get(entry.entry_id) or {}).get("local_client")
+    if client is not None:
+        client.control_enabled = False
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         hass.data[DOMAIN].pop(entry.entry_id)["auth_manager"].close()
 
@@ -95,27 +174,156 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
             update_interval=timedelta(seconds=update_interval),
         )
         self.auth_manager = auth_manager
-        self._devices = {}
+        self.local_client: LocalBusClient | None = None
+        self.local_map: dict[str, int] = {}
+        self.entry: ConfigEntry | None = None
+        # (기기, 하위 기기 종류)마다 마지막 명령 번호. 늦게 끝난 이전 명령이 클라우드로 넘어가지 않게 한다.
+        self._local_sequence: dict[tuple[str, str], int] = {}
 
     async def _async_update_data(self):
         """데이터 업데이트"""
         try:
             devices = await self.auth_manager.get_device_list()
-
-            device_data = {}
-            for device in devices:
-                root_uuid = device.get("rootUuid")
-                if root_uuid:
-                    device_data[root_uuid] = device
-
-            self._devices = device_data
-            return device_data
-
         except CommaxApiError as err:
             raise UpdateFailed(f"Commax API 오류: {err}") from err
         except Exception as err:
             raise UpdateFailed(f"데이터 업데이트 실패: {err}") from err
+        return {device["rootUuid"]: device for device in devices if device.get("rootUuid")}
 
     def get_device_by_uuid(self, root_uuid: str):
-        """UUID로 디바이스 조회"""
-        return self._devices.get(root_uuid)
+        """UUID로 디바이스 조회. 버스에서 최근에 받은 값이 있으면 그 값을 덮어쓴다."""
+        device = (self.data or {}).get(root_uuid)
+        reading = self._local_reading(root_uuid) if device else None
+        return overlay_values(device, reading.values) if reading else device
+
+    def device_available(self, root_uuid: str) -> bool:
+        """클라우드 갱신이 성공했거나 버스 값이 신선하면 사용 가능하다."""
+        if self.last_update_success:
+            return True
+        return self._local_reading(root_uuid) is not None
+
+    def _local_reading(self, root_uuid: str) -> BusReading | None:
+        address = self._local_address(root_uuid)
+        if address is None or self.local_client is None:
+            return None
+        return self.local_client.fresh_reading(address)
+
+    def _local_address(self, root_uuid: str) -> BusAddress | None:
+        device = (self.data or {}).get(root_uuid)
+        number = self.local_map.get(root_uuid)
+        kind = CLOUD_KINDS.get(device.get("commaxDevice")) if device else None
+        if not number or kind is None:
+            return None
+        return BusAddress(kind, number)
+
+    @callback
+    def handle_local_reading(self, reading: BusReading) -> None:
+        """맵핑된 기기의 버스 값이 바뀌면 엔티티를 바로 갱신한다."""
+        if any(self._local_address(root_uuid) == reading.address for root_uuid in self.local_map):
+            self.async_update_listeners()
+
+    async def async_watch_local_freshness(self) -> None:
+        """버스 값이 오래돼 클라우드 값으로 돌아가거나 다시 신선해지면 엔티티를 갱신한다.
+
+        값이 같은 채로 신선함만 바뀌면 handle_local_reading 이 불리지 않아서 따로 본다.
+        """
+        fresh: frozenset[str] = frozenset()
+        while True:
+            await asyncio.sleep(FRESHNESS_CHECK_SECONDS)
+            now = frozenset(root_uuid for root_uuid in self.local_map if self._local_reading(root_uuid))
+            if now != fresh:
+                fresh = now
+                self.async_update_listeners()
+
+    async def async_set_local(self, root_uuid: str, sort: str, value: str) -> bool:
+        """맵핑된 기기의 하위 기기 값 하나를 버스로 바꾼다.
+
+        버스로 처리하지 못하면 False 를 돌려 클라우드로 보내게 한다.
+        """
+        # 같은 하위 기기의 앞선 버스 명령이 늦게 실패해 클라우드로 넘어가지 않게 순번을 올린다.
+        # 끄기는 그 기기의 모든 하위 기기 명령을 대신한다. 버스 제어가 꺼졌거나 맵핑이 없어
+        # 클라우드로 갈 명령도 새 명령이므로 순번은 항상 먼저 올린다.
+        turning_off = value == "off"
+        for key in [k for k in self._local_sequence if k[0] == root_uuid and turning_off] + [(root_uuid, sort)]:
+            self._local_sequence[key] = self._local_sequence.get(key, 0) + 1
+        sequence = self._local_sequence[(root_uuid, sort)]
+
+        client = self.local_client
+        address = self._local_address(root_uuid)
+        if client is None or not client.control_enabled or address is None:
+            return False
+
+        is_light = address.kind is Kind.LIGHT and sort == "switchBinary"
+        try:
+            command = None if is_light else _local_command(address, sort, value)
+        except ValueError as err:
+            _LOGGER.info("버스로 처리하지 않고 클라우드로 보냅니다: %s", err)
+            return False
+        if (not is_light and command is None) or not client.connected:
+            return False
+
+        # 이 명령이 대신하는 클라우드 재전송이 버스로 보낸 새 값을 되돌리지 않게 한다.
+        subdevice = find_subdevice(self.data[root_uuid], sort)
+        self.auth_manager.cancel_pending(
+            root_uuid, subdevice.get("subUuid") if subdevice else None, turning_off=turning_off
+        )
+        try:
+            def current() -> bool:
+                return self._local_sequence.get((root_uuid, sort)) == sequence
+
+            if is_light:
+                # 조명 프레임은 켜기 금지 목록을 아는 set_light 가 만든다.
+                applied = await client.set_light(address.number, value == "on", current)
+            else:
+                applied = await client.control(address, *command, current)
+        except (LocalControlError, ProtectedDeviceError, ValueError) as err:
+            _LOGGER.info("버스로 처리하지 않고 클라우드로 보냅니다: %s", err)
+            applied = False
+        except LocalAnomalyError as err:
+            self.handle_local_anomaly(address_label(address), err)
+            applied = False
+        if self._local_sequence.get((root_uuid, sort)) != sequence:
+            # 기다리는 사이 같은 기기에 새 명령이 왔다. 이 명령을 클라우드로 보내면 새 명령을 되돌린다.
+            _LOGGER.info("같은 기기에 새 명령이 와서 이전 명령은 클라우드로 보내지 않습니다")
+            return True
+        if applied:
+            self.async_update_listeners()
+        return applied
+
+    @callback
+    def handle_local_anomaly(self, label: str, err: LocalAnomalyError) -> None:
+        """버스 명령 중 다른 기기가 바뀌었다. 로컬 제어는 이미 꺼졌다.
+
+        옵션에도 꺼짐을 저장해서 재시작해도 사용자가 다시 켜기 전에는 켜지지 않게 하고, 알린다.
+        """
+        if self.entry is not None and self.entry.options.get(CONF_LOCAL_CONTROL):
+            self.hass.config_entries.async_update_entry(
+                self.entry, options={**self.entry.options, CONF_LOCAL_CONTROL: False}
+            )
+        changed = ", ".join(f"{name} {old}→{new}" for name, (old, new) in sorted(err.changed.items()))
+        persistent_notification.async_create(
+            self.hass,
+            f"{label}을(를) 버스로 제어하는 동안 다른 기기가 바뀌었습니다 ({changed}). "
+            "오동작일 수 있어 로컬 제어를 껐습니다. 월패드나 벽 스위치를 직접 조작한 것이 아니라면 "
+            "통합 옵션에서 로컬 제어를 다시 켜기 전에 원인을 확인하세요.",
+            title="COMMAX 로컬 제어 중지",
+            notification_id=f"{DOMAIN}_local_anomaly",
+        )
+
+
+def _local_command(address: BusAddress, sort: str, value: str) -> tuple[bytes, dict[str, str]] | None:
+    """난방·환기 하위 기기 값 하나를 (버스 프레임, 반영됐을 때 보일 값) 으로 바꾼다. 못 하면 None."""
+    number = address.number
+    if address.kind is Kind.HEATER and sort == "thermostatMode" and value in ("heat", "off"):
+        return heater_power_command(number, value == "heat"), {sort: value}
+    if address.kind is Kind.HEATER and sort == "thermostatSetpoint":
+        # 버스는 1도 단위다. 24.5도 같은 값은 클라우드로 보낸다.
+        if not float(value).is_integer():
+            return None
+        celsius = int(float(value))
+        return heater_setpoint_command(number, celsius), {sort: str(celsius)}
+    if address.kind is Kind.FAN and sort == "switchBinary" and value in ("on", "off"):
+        return fan_power_command(number, value == "on"), {sort: value}
+    if address.kind is Kind.FAN and sort == "fanSpeed":
+        return fan_speed_command(number, value), {sort: value}
+    return None

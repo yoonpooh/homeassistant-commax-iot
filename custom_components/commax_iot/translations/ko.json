@@ -26,16 +26,59 @@
   },
   "options": {
     "step": {
+      "local_result": {
+        "title": "로컬 연결 확인됨",
+        "description": "월패드 버스에서 응답한 기기입니다.\n\n{discovered}\n\n브리지의 TCP 포트에는 보통 인증이 없어 같은 네트워크의 누구나 버스에 쓸 수 있습니다. 브리지를 신뢰할 수 있는 네트워크에만 두세요."
+      },
       "init": {
         "title": "Commax IoT 옵션",
-        "description": "업데이트 간격을 설정하세요",
+        "menu_options": {
+          "settings": "업데이트 간격과 로컬 연결",
+          "local_map": "기기와 버스 번호 잇기"
+        }
+      },
+      "settings": {
+        "title": "Commax IoT 옵션",
+        "description": "업데이트 간격과 월패드 RS485 로컬 연결을 설정하세요. 로컬 연결은 EW11 같은 RS485-TCP 브리지를 월패드 버스에 연결한 경우에만 쓰세요. 저장하면 약 10초 동안 버스를 듣고 연결을 확인합니다. 버스 제어를 켜면 번호를 이은 조명, 보일러, 환기를 버스로 먼저 제어하고, 실패하면 클라우드로 보냅니다. 버스로 켠 환기는 월패드에 수동으로 표시됩니다. 제어 중 다른 기기가 바뀌면 버스 제어를 스스로 끕니다.",
         "data": {
-          "update_interval": "업데이트 간격 (초)"
+          "update_interval": "업데이트 간격 (초)",
+          "local_transport": "로컬 연결 방식",
+          "local_host": "브리지 IP 주소",
+          "local_port": "브리지 TCP 포트",
+          "local_control": "조명·보일러·환기를 버스로 제어 (실험적)",
+          "local_protected_on": "버스로 켜지 않을 조명 번호 (예: 6, 8)"
+        }
+      },
+      "local_map": {
+        "title": "기기와 버스 번호 잇기",
+        "description": "기기마다 월패드 버스 번호를 고르세요. 번호를 이은 기기는 버스에서 15초 안에 받은 상태를 클라우드보다 먼저 씁니다. 목록의 '지금 켜짐/꺼짐'은 버스에서 읽은 실제 상태입니다.\n\n어느 번호인지 모르겠으면 벽 스위치를 누른 뒤 '다시 보기'를 켜고 제출하세요. 최근 바뀐 번호: {recent}",
+        "data": {
+          "refresh": "저장하지 않고 다시 보기"
         }
       }
     },
     "error": {
-      "invalid_interval": "업데이트 간격은 1~3600초 사이여야 합니다."
+      "invalid_interval": "업데이트 간격은 1~3600초 사이여야 합니다.",
+      "local_invalid_transport": "지원하지 않는 연결 방식입니다.",
+      "local_host_required": "브리지 IP 주소를 입력하세요.",
+      "local_invalid_port": "포트는 1~65535 사이여야 합니다.",
+      "local_cannot_connect": "브리지에 연결할 수 없습니다. IP, 포트, 브리지 전원을 확인하세요.",
+      "local_no_data": "브리지에 연결됐지만 데이터가 오지 않습니다. 월패드 배선과 브리지 직렬 설정을 확인하세요.",
+      "local_bad_frames": "데이터는 오지만 해석할 수 없습니다. 통신 속도(9600)와 8N1 설정을 확인하세요. 지원하지 않는 월패드 모델일 수도 있습니다.",
+      "local_duplicate_number": "같은 버스 번호를 두 기기에 줄 수 없습니다.",
+      "local_invalid_protected": "켜기 금지 번호는 1~15 사이 숫자를 쉼표로 구분해 입력하세요."
+    },
+    "abort": {
+      "local_not_running": "로컬 연결이 켜져 있지 않습니다. 먼저 '업데이트 간격과 로컬 연결'에서 브리지를 설정하세요.",
+      "local_nothing_to_map": "버스 번호를 이을 수 있는 기기가 없습니다. 지금은 조명, 보일러, 환기를 지원합니다."
+    }
+  },
+  "selector": {
+    "local_transport": {
+      "options": {
+        "none": "사용 안 함",
+        "tcp": "TCP 브리지 (EW11 등)"
+      }
     }
   }
 }

@@ -2,3 +2,5 @@ AGENTS.md
 .claude
 .github
 .idea
+__pycache__/
+*.pyc

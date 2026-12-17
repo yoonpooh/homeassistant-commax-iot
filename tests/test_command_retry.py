@@ -96,6 +96,7 @@ def _switch(manager, commax_device: str = DEVICE_TYPE_LIGHT):
     }
     coordinator = mock.Mock(last_update_success=True)
     coordinator.get_device_by_uuid.return_value = device
+    coordinator.async_set_local = mock.AsyncMock(return_value=False)
     entity = CommaxSwitch(coordinator, manager, device)
     entity.async_write_ha_state = lambda: None
     return entity

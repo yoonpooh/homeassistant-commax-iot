@@ -26,16 +26,59 @@
   },
   "options": {
     "step": {
+      "local_result": {
+        "title": "Local connection verified",
+        "description": "Devices that answered on the wallpad bus:\n\n{discovered}\n\nBridge TCP ports usually have no authentication, so anyone on the same network can write to the bus. Keep the bridge on a trusted network."
+      },
       "init": {
         "title": "Commax IoT Options",
-        "description": "Configure polling update interval",
+        "menu_options": {
+          "settings": "Update interval and local connection",
+          "local_map": "Map devices to bus numbers"
+        }
+      },
+      "settings": {
+        "title": "Commax IoT Options",
+        "description": "Configure the polling interval and the wallpad RS485 local connection. Use the local connection only if an RS485-to-TCP bridge such as EW11 is wired to the wallpad bus. On save, the bus is monitored for about 10 seconds to check the connection. With bus control on, mapped lights, boilers and the ventilation fan are controlled over the bus first and fall back to the cloud. A fan turned on over the bus shows as manual on the wallpad. If another device changes during a command, bus control turns itself off.",
         "data": {
-          "update_interval": "Update Interval (seconds)"
+          "update_interval": "Update Interval (seconds)",
+          "local_transport": "Local connection",
+          "local_host": "Bridge IP address",
+          "local_port": "Bridge TCP port",
+          "local_control": "Control lights, boilers and the fan over the bus (experimental)",
+          "local_protected_on": "Light numbers never turned on over the bus (e.g. 6, 8)"
+        }
+      },
+      "local_map": {
+        "title": "Map devices to bus numbers",
+        "description": "Pick the wallpad bus number for each device. Mapped devices use the state read from the bus in the last 15 seconds before the cloud value. 'on/off now' in the list is the real state read from the bus.\n\nIf you are not sure which number it is, press the wall switch, tick 'Refresh' and submit. Recently changed: {recent}",
+        "data": {
+          "refresh": "Refresh without saving"
         }
       }
     },
     "error": {
-      "invalid_interval": "Update interval must be between 1 and 3600 seconds."
+      "invalid_interval": "Update interval must be between 1 and 3600 seconds.",
+      "local_invalid_transport": "Unsupported connection type.",
+      "local_host_required": "Enter the bridge IP address.",
+      "local_invalid_port": "Port must be between 1 and 65535.",
+      "local_cannot_connect": "Cannot connect to the bridge. Check the IP, port and bridge power.",
+      "local_no_data": "Connected, but no data arrived. Check the wallpad wiring and the bridge serial settings.",
+      "local_bad_frames": "Data arrived but could not be decoded. Check the baud rate (9600) and 8N1 settings. The wallpad model may be unsupported.",
+      "local_duplicate_number": "The same bus number cannot be given to two devices.",
+      "local_invalid_protected": "Enter protected light numbers between 1 and 15, separated by commas."
+    },
+    "abort": {
+      "local_not_running": "The local connection is off. Set up the bridge under 'Update interval and local connection' first.",
+      "local_nothing_to_map": "No device can be mapped to a bus number. Lights, boilers and the ventilation fan are supported for now."
+    }
+  },
+  "selector": {
+    "local_transport": {
+      "options": {
+        "none": "Disabled",
+        "tcp": "TCP bridge (EW11, etc.)"
+      }
     }
   }
 }

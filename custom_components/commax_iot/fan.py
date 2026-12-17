@@ -172,7 +172,7 @@ class CommaxFan(CoordinatorEntity, FanEntity):
     @property
     def available(self) -> bool:
         """디바이스가 사용 가능한지 반환"""
-        return self.coordinator.last_update_success and self._switch_subdevice is not None
+        return self.coordinator.device_available(self._root_uuid) and self._switch_subdevice is not None
 
     def _get_switch_state(self) -> bool:
         """전원 상태 확인"""
@@ -364,6 +364,9 @@ class CommaxFan(CoordinatorEntity, FanEntity):
         if self._command_lock is None:
             self._command_lock = asyncio.Lock()
         async with self._command_lock:
+            if await self._send_local(subdevice_payloads):
+                self.async_write_ha_state()
+                return
             for payload in subdevice_payloads:
                 device_data = build_device_command(self._device_data, self._nickname, payload)
 
@@ -382,6 +385,21 @@ class CommaxFan(CoordinatorEntity, FanEntity):
             self.async_write_ha_state()
 
         schedule_refresh(self.coordinator)
+
+    async def _send_local(self, subdevice_payloads: list[dict]) -> bool:
+        """전원과 풍량 명령을 버스로 보낸다. 모두 반영되면 True.
+
+        버스로는 모드를 바꿀 수 없어 모드 명령은 건너뛴다. 버스로 켜면 월패드에는 수동으로 표시된다.
+        """
+        payloads = [p for p in subdevice_payloads if p.get("sort") != SUBDEVICE_FAN_MODE]
+        if not payloads:
+            return False
+        for payload in payloads:
+            if not await self.coordinator.async_set_local(
+                self._root_uuid, payload.get("sort"), payload.get("value")
+            ):
+                return False
+        return True
 
     @callback
     def _handle_coordinator_update(self) -> None:

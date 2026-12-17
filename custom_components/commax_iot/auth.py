@@ -90,6 +90,10 @@ class CommaxAuthManager:
         self._authenticated = False
         self._verify_tasks: Dict[tuple, asyncio.Task] = {}
         self._latest_command: Dict[tuple, object] = {}
+        # 버스 명령이 대신한 클라우드 요청의 토큰. 잠금을 기다리던 그 요청은 보내지 않는다.
+        self._replaced_by_bus: set = set()
+        # 잠금을 기다리는 클라우드 요청 {토큰: 키}
+        self._waiting: Dict[object, tuple] = {}
         self._command_lock = asyncio.Lock()
         self._closed = False
 
@@ -299,13 +303,31 @@ class CommaxAuthManager:
                     self._latest_command[other] = None
 
         # 전송을 직렬화해 재전송 중인 이전 명령이 새 명령보다 늦게 나가지 않게 한다
-        async with self._command_lock:
+        self._waiting[token] = key
+        try:
+            await self._command_lock.acquire()
+        except BaseException:
+            # 기다리다 취소됐다. 기록을 남기지 않는다.
+            self._replaced_by_bus.discard(token)
+            raise
+        finally:
+            self._waiting.pop(token, None)
+        try:
             if self._closed:
+                return False
+            # 잠금을 기다리는 사이 버스로 보낸 더 새 명령이 이 요청을 대신했다.
+            # 요청마다 따로 기록해서, 뒤에 온 다른 요청이 표시를 덮어써도 살아나지 않는다.
+            # (클라우드 명령끼리는 예전처럼 순서대로 보낸다.)
+            if token in self._replaced_by_bus:
+                self._replaced_by_bus.discard(token)
                 return False
             for pending in list(self._verify_tasks):
                 if pending == key or (turning_off and pending[0] == root):
                     self._verify_tasks.pop(pending).cancel()
             success = await self._post_command(device_data)
+        finally:
+            self._command_lock.release()
+            self._replaced_by_bus.discard(token)
 
         if success and self._latest_command.get(key) is token and not self._closed:
             task = asyncio.create_task(
@@ -314,6 +336,26 @@ class CommaxAuthManager:
             self._verify_tasks[key] = task
             task.add_done_callback(lambda done: self._forget_verify(key, done))
         return success
+
+    def cancel_pending(self, root_uuid: str, sub_uuid: Optional[str], *, turning_off: bool) -> None:
+        """버스로 새 명령을 보내기 전에, 그 명령이 대신하는 클라우드 재전송을 멈춘다.
+
+        같은 하위 기기의 재전송만 멈춘다. 끄는 명령이면 send_device_command 처럼 그 기기의
+        다른 재전송(모드·풍량·온도)도 멈춘다.
+        """
+        def replaced(key: tuple) -> bool:
+            return key[0] == root_uuid and (turning_off or sub_uuid in key[1])
+
+        for key in self._latest_command:
+            if replaced(key):
+                self._latest_command[key] = None
+        # 잠금을 기다리는 요청만 기록한다. 끝난 요청은 기록할 필요가 없고, 기록하면 쌓이기만 한다.
+        for token, key in self._waiting.items():
+            if replaced(key):
+                self._replaced_by_bus.add(token)
+        for key in list(self._verify_tasks):
+            if replaced(key):
+                self._verify_tasks.pop(key).cancel()
 
     def _forget_verify(self, key: tuple, task: asyncio.Task) -> None:
         if self._verify_tasks.get(key) is task:
