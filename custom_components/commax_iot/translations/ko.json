@@ -28,14 +28,35 @@
     "step": {
       "init": {
         "title": "Commax IoT 옵션",
-        "description": "업데이트 간격을 설정하세요",
+        "description": "업데이트 간격과 월패드 RS485 로컬 연결을 설정하세요. 로컬 연결은 EW11 같은 RS485-TCP 브리지를 월패드 버스에 연결한 경우에만 쓰세요. 저장하면 약 10초 동안 버스를 듣고 연결을 확인합니다. 지금은 버스를 듣기만 하고 기기를 제어하지 않습니다.",
         "data": {
-          "update_interval": "업데이트 간격 (초)"
+          "update_interval": "업데이트 간격 (초)",
+          "local_transport": "로컬 연결 방식",
+          "local_host": "브리지 IP 주소",
+          "local_port": "브리지 TCP 포트"
         }
+      },
+      "local_result": {
+        "title": "로컬 연결 확인됨",
+        "description": "월패드 버스에서 응답한 기기입니다.\n\n{discovered}\n\n브리지의 TCP 포트에는 보통 인증이 없어 같은 네트워크의 누구나 버스에 쓸 수 있습니다. 브리지를 신뢰할 수 있는 네트워크에만 두세요."
       }
     },
     "error": {
-      "invalid_interval": "업데이트 간격은 1~3600초 사이여야 합니다."
+      "invalid_interval": "업데이트 간격은 1~3600초 사이여야 합니다.",
+      "local_invalid_transport": "지원하지 않는 연결 방식입니다.",
+      "local_host_required": "브리지 IP 주소를 입력하세요.",
+      "local_invalid_port": "포트는 1~65535 사이여야 합니다.",
+      "local_cannot_connect": "브리지에 연결할 수 없습니다. IP, 포트, 브리지 전원을 확인하세요.",
+      "local_no_data": "브리지에 연결됐지만 데이터가 오지 않습니다. 월패드 배선과 브리지 직렬 설정을 확인하세요.",
+      "local_bad_frames": "데이터는 오지만 해석할 수 없습니다. 통신 속도(9600)와 8N1 설정을 확인하세요. 지원하지 않는 월패드 모델일 수도 있습니다."
+    }
+  },
+  "selector": {
+    "local_transport": {
+      "options": {
+        "none": "사용 안 함",
+        "tcp": "TCP 브리지 (EW11 등)"
+      }
     }
   }
 }

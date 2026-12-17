@@ -25,6 +25,7 @@ def install_homeassistant_stubs() -> None:
     core = types.ModuleType("homeassistant.core")
     helpers = types.ModuleType("homeassistant.helpers")
     aiohttp_client = types.ModuleType("homeassistant.helpers.aiohttp_client")
+    selector = types.ModuleType("homeassistant.helpers.selector")
     entity = types.ModuleType("homeassistant.helpers.entity")
     entity_platform = types.ModuleType("homeassistant.helpers.entity_platform")
     update_coordinator = types.ModuleType("homeassistant.helpers.update_coordinator")
@@ -160,6 +161,22 @@ def install_homeassistant_stubs() -> None:
     core.callback = callback
 
     aiohttp_client.async_get_clientsession = async_get_clientsession
+
+    class SelectSelectorConfig(dict):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+
+    class SelectSelector:
+        def __init__(self, config):
+            self.config = config
+
+    class SelectSelectorMode:
+        DROPDOWN = "dropdown"
+
+    selector.SelectSelector = SelectSelector
+    selector.SelectSelectorConfig = SelectSelectorConfig
+    selector.SelectSelectorMode = SelectSelectorMode
+    helpers.selector = selector
     entity.DeviceInfo = DeviceInfo
     entity_platform.AddEntitiesCallback = AddEntitiesCallback
     update_coordinator.CoordinatorEntity = CoordinatorEntity
@@ -193,6 +210,7 @@ def install_homeassistant_stubs() -> None:
             "homeassistant.core": core,
             "homeassistant.helpers": helpers,
             "homeassistant.helpers.aiohttp_client": aiohttp_client,
+            "homeassistant.helpers.selector": selector,
             "homeassistant.helpers.entity": entity,
             "homeassistant.helpers.entity_platform": entity_platform,
             "homeassistant.helpers.update_coordinator": update_coordinator,

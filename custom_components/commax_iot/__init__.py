@@ -9,15 +9,21 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .auth import CommaxApiError, CommaxAuthManager
 from .const import (
+    CONF_LOCAL_HOST,
+    CONF_LOCAL_PORT,
+    CONF_LOCAL_TRANSPORT,
     CONF_MOBILE_UUID,
     CONF_RESOURCE_NO,
     CONF_UPDATE_INTERVAL,
     CONF_USER_ID,
     CONF_USER_PASS,
+    DEFAULT_LOCAL_PORT,
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
+    LOCAL_TRANSPORT_TCP,
     PLATFORMS,
 )
+from .local import LocalBusClient
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -63,11 +69,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN][entry.entry_id] = {
         "coordinator": coordinator,
         "auth_manager": auth_manager,
+        "local_client": _start_local_client(hass, entry),
     }
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     return True
+
+
+def _start_local_client(hass: HomeAssistant, entry: ConfigEntry) -> LocalBusClient | None:
+    """옵션에 RS485 로컬 연결이 있으면 버스 수신을 시작한다. 언로드 때 함께 멈춘다."""
+    if entry.options.get(CONF_LOCAL_TRANSPORT) != LOCAL_TRANSPORT_TCP:
+        return None
+    client = LocalBusClient(
+        entry.options[CONF_LOCAL_HOST],
+        entry.options.get(CONF_LOCAL_PORT, DEFAULT_LOCAL_PORT),
+    )
+    entry.async_create_background_task(hass, client.run(), f"{DOMAIN}_local_bus")
+    return client
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:

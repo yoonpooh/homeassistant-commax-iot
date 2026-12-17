@@ -17,6 +17,14 @@ CONF_USER_ID = "user_id"
 CONF_USER_PASS = "user_pass"
 CONF_RESOURCE_NO = "resource_no"
 CONF_UPDATE_INTERVAL = "update_interval"
+CONF_LOCAL_TRANSPORT = "local_transport"
+CONF_LOCAL_HOST = "local_host"
+CONF_LOCAL_PORT = "local_port"
+
+# 월패드 RS485 로컬 연결 방식
+LOCAL_TRANSPORT_NONE = "none"
+LOCAL_TRANSPORT_TCP = "tcp"
+DEFAULT_LOCAL_PORT = 8899  # EW11 기본 TCP 서버 포트
 
 # 기본값
 DEFAULT_UPDATE_INTERVAL = 30

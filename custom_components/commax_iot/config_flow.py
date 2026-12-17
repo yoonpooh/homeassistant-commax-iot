@@ -5,19 +5,28 @@ import uuid
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_NAME
+from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .auth import CommaxApiError, CommaxAuthManager, CommaxAuthenticationError
 from .const import (
+    CONF_LOCAL_HOST,
+    CONF_LOCAL_PORT,
+    CONF_LOCAL_TRANSPORT,
     CONF_MOBILE_UUID,
     CONF_RESOURCE_NO,
     CONF_UPDATE_INTERVAL,
     CONF_USER_ID,
     CONF_USER_PASS,
+    DEFAULT_LOCAL_PORT,
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
+    LOCAL_TRANSPORT_NONE,
+    LOCAL_TRANSPORT_TCP,
     NAME,
 )
+from .local import probe
+from .rs485 import Kind
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -31,6 +40,47 @@ def _validate_update_interval(value) -> int:
     if interval < MIN_UPDATE_INTERVAL or interval > MAX_UPDATE_INTERVAL:
         raise ValueError
     return interval
+
+
+class LocalOptionError(ValueError):
+    """로컬 연결 입력 오류. 인자는 설정 화면 오류 키다."""
+
+
+def _validate_local_options(user_input: dict) -> dict:
+    """로컬 연결 입력을 검증해 저장할 옵션으로 바꾼다."""
+    transport = user_input.get(CONF_LOCAL_TRANSPORT, LOCAL_TRANSPORT_NONE)
+    if transport == LOCAL_TRANSPORT_NONE:
+        return {CONF_LOCAL_TRANSPORT: LOCAL_TRANSPORT_NONE}
+    if transport != LOCAL_TRANSPORT_TCP:
+        raise LocalOptionError("local_invalid_transport")
+    host = str(user_input.get(CONF_LOCAL_HOST) or "").strip()
+    if not host:
+        raise LocalOptionError("local_host_required")
+    try:
+        port = int(user_input.get(CONF_LOCAL_PORT, DEFAULT_LOCAL_PORT))
+    except (TypeError, ValueError) as err:
+        raise LocalOptionError("local_invalid_port") from err
+    if not 1 <= port <= 65535:
+        raise LocalOptionError("local_invalid_port")
+    return {CONF_LOCAL_TRANSPORT: LOCAL_TRANSPORT_TCP, CONF_LOCAL_HOST: host, CONF_LOCAL_PORT: port}
+
+
+_KIND_LABELS = {
+    Kind.LIGHT: "조명",
+    Kind.HEATER: "난방",
+    Kind.OUTLET: "콘센트",
+    Kind.FAN: "환기",
+    Kind.GAS: "가스",
+}
+
+
+def _describe_discovered(discovered: dict) -> str:
+    """찾은 기기를 사람이 읽을 한 줄씩으로 만든다."""
+    lines = [
+        f"{_KIND_LABELS[kind]}: {', '.join(str(n) for n in numbers)}번"
+        for kind, numbers in sorted(discovered.items(), key=lambda item: list(Kind).index(item[0]))
+    ]
+    return "\n".join(lines) or "응답한 기기가 없습니다."
 
 
 class CommaxIoTConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -131,33 +181,71 @@ class CommaxIoTConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
     """Commax IoT 옵션 설정 흐름."""
 
+    def __init__(self, config_entry) -> None:
+        super().__init__(config_entry)
+        self._pending_options: dict = {}
+        self._discovered_text = ""
+
     async def async_step_init(self, user_input=None):
-        """옵션 초기 단계."""
+        """업데이트 간격과 월패드 RS485 로컬 연결을 설정한다."""
         errors = {}
+        current = {**self.config_entry.data, **self.config_entry.options, **(user_input or {})}
 
         if user_input is not None:
             try:
                 update_interval = _validate_update_interval(
                     user_input.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
                 )
-                return self.async_create_entry(
-                    title="",
-                    data={CONF_UPDATE_INTERVAL: update_interval},
-                )
+                local_options = _validate_local_options(user_input)
+            except LocalOptionError as err:
+                errors["base"] = str(err)
             except (TypeError, ValueError):
                 errors["base"] = "invalid_interval"
-
-        current_interval = self.config_entry.options.get(
-            CONF_UPDATE_INTERVAL,
-            self.config_entry.data.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL),
-        )
+            else:
+                options = {CONF_UPDATE_INTERVAL: update_interval, **local_options}
+                if local_options[CONF_LOCAL_TRANSPORT] == LOCAL_TRANSPORT_NONE:
+                    return self.async_create_entry(title="", data=options)
+                result = await probe(local_options[CONF_LOCAL_HOST], local_options[CONF_LOCAL_PORT])
+                if result.error:
+                    errors["base"] = result.error
+                else:
+                    self._pending_options = options
+                    self._discovered_text = _describe_discovered(result.discovered)
+                    return await self.async_step_local_result()
 
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
                 {
-                    vol.Required(CONF_UPDATE_INTERVAL, default=current_interval): int,
+                    vol.Required(
+                        CONF_UPDATE_INTERVAL,
+                        default=current.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL),
+                    ): int,
+                    vol.Required(
+                        CONF_LOCAL_TRANSPORT,
+                        default=current.get(CONF_LOCAL_TRANSPORT, LOCAL_TRANSPORT_NONE),
+                    ): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=[LOCAL_TRANSPORT_NONE, LOCAL_TRANSPORT_TCP],
+                            translation_key=CONF_LOCAL_TRANSPORT,
+                            mode=selector.SelectSelectorMode.DROPDOWN,
+                        )
+                    ),
+                    vol.Optional(CONF_LOCAL_HOST, default=current.get(CONF_LOCAL_HOST, "")): str,
+                    vol.Optional(
+                        CONF_LOCAL_PORT, default=current.get(CONF_LOCAL_PORT, DEFAULT_LOCAL_PORT)
+                    ): int,
                 }
             ),
             errors=errors,
+        )
+
+    async def async_step_local_result(self, user_input=None):
+        """연결 확인에서 찾은 기기를 보여주고 저장한다."""
+        if user_input is not None:
+            return self.async_create_entry(title="", data=self._pending_options)
+        return self.async_show_form(
+            step_id="local_result",
+            data_schema=vol.Schema({}),
+            description_placeholders={"discovered": self._discovered_text},
         )

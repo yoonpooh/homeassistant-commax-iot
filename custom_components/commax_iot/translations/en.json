@@ -28,14 +28,35 @@
     "step": {
       "init": {
         "title": "Commax IoT Options",
-        "description": "Configure polling update interval",
+        "description": "Configure the polling interval and the wallpad RS485 local connection. Use the local connection only if an RS485-to-TCP bridge such as EW11 is wired to the wallpad bus. On save, the bus is monitored for about 10 seconds to check the connection. The local connection only listens for now and does not control devices.",
         "data": {
-          "update_interval": "Update Interval (seconds)"
+          "update_interval": "Update Interval (seconds)",
+          "local_transport": "Local connection",
+          "local_host": "Bridge IP address",
+          "local_port": "Bridge TCP port"
         }
+      },
+      "local_result": {
+        "title": "Local connection verified",
+        "description": "Devices that answered on the wallpad bus:\n\n{discovered}\n\nBridge TCP ports usually have no authentication, so anyone on the same network can write to the bus. Keep the bridge on a trusted network."
       }
     },
     "error": {
-      "invalid_interval": "Update interval must be between 1 and 3600 seconds."
+      "invalid_interval": "Update interval must be between 1 and 3600 seconds.",
+      "local_invalid_transport": "Unsupported connection type.",
+      "local_host_required": "Enter the bridge IP address.",
+      "local_invalid_port": "Port must be between 1 and 65535.",
+      "local_cannot_connect": "Cannot connect to the bridge. Check the IP, port and bridge power.",
+      "local_no_data": "Connected, but no data arrived. Check the wallpad wiring and the bridge serial settings.",
+      "local_bad_frames": "Data arrived but could not be decoded. Check the baud rate (9600) and 8N1 settings. The wallpad model may be unsupported."
+    }
+  },
+  "selector": {
+    "local_transport": {
+      "options": {
+        "none": "Disabled",
+        "tcp": "TCP bridge (EW11, etc.)"
+      }
     }
   }
 }
