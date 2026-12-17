@@ -50,11 +50,27 @@ def get_current_subdevice(coordinator, root_uuid: str, sub_uuid: Optional[str]) 
 
 
 def update_subdevice_value(coordinator, root_uuid: str, sub_uuid: Optional[str], value: str) -> bool:
+    """받아들여진 명령 값을 HA 가 보는 기기 값에 반영한다.
+
+    버스 값을 덮어 보여주는 기기면 그 사본이 바뀌어 화면은 실제 버스 값 그대로다(예전과 같다).
+    엔티티가 다음 명령을 건너뛸지 판단할 수 있게 명령 값은 따로 기록한다(recent_command).
+    """
     subdevice = get_current_subdevice(coordinator, root_uuid, sub_uuid) if sub_uuid else None
     if subdevice is None:
         return False
     subdevice["value"] = value
+    coordinator.mark_commanded(root_uuid, subdevice.get("sort"), value)
     return True
+
+def planned_value(coordinator, root_uuid: str, subdevice: Optional[dict]) -> Optional[str]:
+    """건너뛰기 판단용 값. 방금 받아들여진 명령이 있으면 그 값, 없으면 지금 보이는 값."""
+    if not subdevice:
+        return None
+    recent = coordinator.recent_command(root_uuid, subdevice.get("sort"))
+    if recent is not None:
+        return recent
+    current = get_current_subdevice(coordinator, root_uuid, subdevice.get("subUuid"))
+    return (subdevice if current is None else current).get("value")
 
 
 def build_set_command(subdevice: dict, value: str) -> dict:

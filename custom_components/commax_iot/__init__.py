@@ -1,6 +1,7 @@
 """Commax IoT 통합 구성요소"""
 import asyncio
 import logging
+import time
 from datetime import timedelta
 
 from homeassistant.components import persistent_notification
@@ -11,8 +12,9 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .auth import CommaxApiError, CommaxAuthManager
+from .auth import BusBackup, CommaxApiError, CommaxAuthManager
 from .const import (
+    COMMAND_SETTLE_SECONDS,
     CONF_LOCAL_CONTROL,
     CONF_LOCAL_HOST,
     CONF_LOCAL_MAP,
@@ -30,7 +32,7 @@ from .const import (
     LOCAL_TRANSPORT_TCP,
     PLATFORMS,
 )
-from .device import CLOUD_KINDS, find_subdevice, overlay_values
+from .device import CLOUD_KINDS, overlay_values
 from .local import LocalAnomalyError, LocalBusClient, LocalControlError, address_label
 from .rs485 import (
     BusAddress,
@@ -41,6 +43,7 @@ from .rs485 import (
     fan_speed_command,
     heater_power_command,
     heater_setpoint_command,
+    light_command,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -179,6 +182,10 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         self.entry: ConfigEntry | None = None
         # (기기, 하위 기기 종류)마다 마지막 명령 번호. 늦게 끝난 이전 명령이 클라우드로 넘어가지 않게 한다.
         self._local_sequence: dict[tuple[str, str], int] = {}
+        # 하위 기기마다 HA 명령이 마지막으로 받아들여진 시각(time.monotonic)
+        self._commanded_at: dict[tuple[str, str], tuple[float, str]] = {}
+        # 마지막 점검 때 엔티티에 보이던 버스 값
+        self._shown: dict[str, tuple] = {}
 
     async def _async_update_data(self):
         """데이터 업데이트"""
@@ -191,10 +198,40 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         return {device["rootUuid"]: device for device in devices if device.get("rootUuid")}
 
     def get_device_by_uuid(self, root_uuid: str):
-        """UUID로 디바이스 조회. 버스에서 최근에 받은 값이 있으면 그 값을 덮어쓴다."""
+        """UUID로 디바이스 조회. 버스에서 최근에 받은 값이 있으면 그 값을 덮어쓴다.
+
+        HA 에서 명령을 보낸 하위 기기는 그 뒤에 받은 버스 값만 덮어쓴다. 클라우드가 먼저
+        바꿨으면 그 전 버스 값은 낡아서, 덮어쓰면 다음 명령(온도·풍량)을 잘못 건너뛴다.
+        """
         device = (self.data or {}).get(root_uuid)
-        reading = self._local_reading(root_uuid) if device else None
-        return overlay_values(device, reading.values) if reading else device
+        values = self._bus_values(root_uuid) if device else {}
+        return overlay_values(device, values) if values else device
+
+    def _bus_values(self, root_uuid: str) -> dict[str, str]:
+        """클라우드 값 위에 덮을 버스 값. 버스 값은 실제 기기 상태라 그대로 보여준다."""
+        reading = self._local_reading(root_uuid)
+        return dict(reading.values) if reading else {}
+
+    def recent_command(self, root_uuid: str, sort: str | None) -> str | None:
+        """이 하위 기기에 방금(COMMAND_SETTLE_SECONDS 안) 받아들여진 명령 값. 없으면 None.
+
+        표시에는 쓰지 않는다. 엔티티가 "이미 그 값" 이라며 다음 명령을 건너뛸지 판단할 때만 쓴다.
+        기기가 바뀌기 전의 버스 값이나 낡은 클라우드 값 때문에 사용자의 다음 명령을 버리지 않으려는 것이다.
+        """
+        commanded = self._commanded_at.get((root_uuid, sort)) if sort else None
+        if commanded is None or time.monotonic() - commanded[0] > COMMAND_SETTLE_SECONDS:
+            return None
+        return commanded[1]
+
+    def mark_commanded(self, root_uuid: str, sort: str | None, value: str) -> None:
+        """클라우드나 버스가 이 하위 기기 명령을 받아들였다 (recent_command 참고)."""
+        if sort:
+            if value == "off":
+                # 끄기는 그 기기의 이전 명령(풍량·온도) 재시도를 취소한다. 그 값을 계속 믿으면 다시 켤 때
+                # 이미 그 값이라며 건너뛴다.
+                for key in [k for k in self._commanded_at if k[0] == root_uuid]:
+                    del self._commanded_at[key]
+            self._commanded_at[(root_uuid, sort)] = (time.monotonic(), value)
 
     def device_available(self, root_uuid: str) -> bool:
         """클라우드 갱신이 성공했거나 버스 값이 신선하면 사용 가능하다."""
@@ -223,26 +260,28 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
             self.async_update_listeners()
 
     async def async_watch_local_freshness(self) -> None:
-        """버스 값이 오래돼 클라우드 값으로 돌아가거나 다시 신선해지면 엔티티를 갱신한다.
+        """엔티티에 보이는 버스 값이 바뀌면 엔티티를 갱신한다.
 
-        값이 같은 채로 신선함만 바뀌면 handle_local_reading 이 불리지 않아서 따로 본다.
+        버스 값이 같은 채로 신선함이 바뀌거나, 명령 뒤 처음으로 버스 값을 다시 덮게 되면
+        handle_local_reading 이 불리지 않아서 따로 본다.
         """
-        fresh: frozenset[str] = frozenset()
         while True:
             await asyncio.sleep(FRESHNESS_CHECK_SECONDS)
-            now = frozenset(root_uuid for root_uuid in self.local_map if self._local_reading(root_uuid))
-            if now != fresh:
-                fresh = now
+            now = {root_uuid: tuple(sorted(self._bus_values(root_uuid).items())) for root_uuid in self.local_map}
+            if now != self._shown:
+                self._shown = now
                 self.async_update_listeners()
 
-    async def async_set_local(self, root_uuid: str, sort: str, value: str) -> bool:
-        """맵핑된 기기의 하위 기기 값 하나를 버스로 바꾼다.
+    def bus_backup(self, root_uuid: str, sort: str, value: str) -> BusBackup | None:
+        """명령 하나를 시작한다. 클라우드가 처리하지 못하면 쓸 버스 백업을 돌려준다.
 
-        버스로 처리하지 못하면 False 를 돌려 클라우드로 보내게 한다.
+        같은 기기의 이전 명령이 아직 버스로 갈 차례를 기다리고 있으면, 이 명령이 그 명령을
+        낡게 만든다. 끄기는 그 기기의 모든 하위 기기 명령을 낡게 만든다.
+
+        버스로 보낼 수 없으면(연결·제어·맵핑이 없거나 버스로 못 보내는 값) None. 그러면 클라우드
+        경로만 예전처럼 동작한다. 주소와 프레임은 지금 정해 둔다. 확인하는 사이 기기가 클라우드
+        목록에서 빠져도 버스로는 보낼 수 있어야 해서다.
         """
-        # 같은 하위 기기의 앞선 버스 명령이 늦게 실패해 클라우드로 넘어가지 않게 순번을 올린다.
-        # 끄기는 그 기기의 모든 하위 기기 명령을 대신한다. 버스 제어가 꺼졌거나 맵핑이 없어
-        # 클라우드로 갈 명령도 새 명령이므로 순번은 항상 먼저 올린다.
         turning_off = value == "off"
         for key in [k for k in self._local_sequence if k[0] == root_uuid and turning_off] + [(root_uuid, sort)]:
             self._local_sequence[key] = self._local_sequence.get(key, 0) + 1
@@ -250,45 +289,59 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
 
         client = self.local_client
         address = self._local_address(root_uuid)
-        if client is None or not client.control_enabled or address is None:
-            return False
-
+        if client is None or not client.control_enabled or not client.connected or address is None:
+            return None
+        if client.fresh_reading(address) is None:
+            # 최근 상태가 없으면 송신기가 보내지 않는다. 백업 없이 클라우드 동작을 그대로 따른다.
+            return None
         is_light = address.kind is Kind.LIGHT and sort == "switchBinary"
         try:
-            command = None if is_light else _local_command(address, sort, value)
-        except ValueError as err:
-            _LOGGER.info("버스로 처리하지 않고 클라우드로 보냅니다: %s", err)
-            return False
-        if (not is_light and command is None) or not client.connected:
-            return False
-
-        # 이 명령이 대신하는 클라우드 재전송이 버스로 보낸 새 값을 되돌리지 않게 한다.
-        subdevice = find_subdevice(self.data[root_uuid], sort)
-        self.auth_manager.cancel_pending(
-            root_uuid, subdevice.get("subUuid") if subdevice else None, turning_off=turning_off
-        )
-        try:
-            def current() -> bool:
-                return self._local_sequence.get((root_uuid, sort)) == sequence
-
             if is_light:
-                # 조명 프레임은 켜기 금지 목록을 아는 set_light 가 만든다.
-                applied = await client.set_light(address.number, value == "on", current)
+                # 켜기 금지 조명이면 여기서 ProtectedDeviceError(ValueError) 가 난다.
+                light_command(address.number, value == "on", client.protected_on)
+                command = None
             else:
-                applied = await client.control(address, *command, current)
-        except (LocalControlError, ProtectedDeviceError, ValueError) as err:
-            _LOGGER.info("버스로 처리하지 않고 클라우드로 보냅니다: %s", err)
-            applied = False
-        except LocalAnomalyError as err:
-            self.handle_local_anomaly(address_label(address), err)
-            applied = False
-        if self._local_sequence.get((root_uuid, sort)) != sequence:
-            # 기다리는 사이 같은 기기에 새 명령이 왔다. 이 명령을 클라우드로 보내면 새 명령을 되돌린다.
-            _LOGGER.info("같은 기기에 새 명령이 와서 이전 명령은 클라우드로 보내지 않습니다")
-            return True
-        if applied:
-            self.async_update_listeners()
-        return applied
+                command = _local_command(address, sort, value)
+                if command is None:
+                    return None
+        except ValueError as err:
+            _LOGGER.info("버스로 보낼 수 없는 명령입니다: %s", err)
+            return None
+
+        def current() -> bool:
+            return self._local_sequence.get((root_uuid, sort)) == sequence
+
+        def read(since: float) -> str | None:
+            reading = client.reading_since(address, since)
+            return reading.values.get(sort) if reading else None
+
+        async def send(since: float) -> bool:
+            # 기다리는 사이 다시 불러온 설정에서 이 연결은 멈췄을 수 있다.
+            if self.local_client is not client or not client.control_enabled or not current():
+                return False
+            if not client.connected:
+                return False
+            try:
+                if is_light:
+                    # 조명 프레임은 켜기 금지 목록을 아는 set_light 가 만든다.
+                    applied = await client.set_light(address.number, value == "on", current, since)
+                else:
+                    applied = await client.control(address, *command, current, since)
+            except (LocalControlError, ProtectedDeviceError, ValueError) as err:
+                _LOGGER.info("버스로 보내지 못했습니다: %s", err)
+                applied = False
+            except LocalAnomalyError as err:
+                self.handle_local_anomaly(address_label(address), err)
+                applied = False
+            if not current():
+                # 더 새 명령이 대신한다. 반영 안 됨으로 끝내 HA 표시를 덮어쓰지 않는다.
+                _LOGGER.info("같은 기기에 새 명령이 와서 이전 명령은 더 보내지 않습니다")
+                return False
+            if applied:
+                self.async_update_listeners()
+            return applied
+
+        return BusBackup(send=send, read=read)
 
     @callback
     def handle_local_anomaly(self, label: str, err: LocalAnomalyError) -> None:

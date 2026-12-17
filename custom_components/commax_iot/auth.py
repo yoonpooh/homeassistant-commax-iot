@@ -4,7 +4,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Dict, List, Optional
+from dataclasses import dataclass
+from typing import Awaitable, Callable, Dict, List, Optional
 
 import aiohttp
 
@@ -13,6 +14,7 @@ from .const import (
     AUTH_URL,
     COMMAND_LATE_RETRY_DELAY,
     COMMAND_RETRY_COUNT,
+    COMMAND_TIMEOUT,
     COMMAND_URL,
     COMMAND_VERIFY_DELAY,
     DEFAULT_CLIENT_ID,
@@ -37,6 +39,20 @@ class CommaxApiError(Exception):
 class CommaxAuthenticationError(CommaxApiError):
     """Raised when authentication against the Commax API fails."""
 
+
+@dataclass(frozen=True)
+class BusBackup:
+    """클라우드 명령 하나(하위 기기 값 하나)의 버스 백업.
+
+    send: 같은 값을 버스로 보낸다. 인자는 이 명령의 클라우드 전송을 시작한 시각(time.monotonic)이고,
+        그 뒤에 받은 버스 값만 "이미 반영됨" 으로 본다. 반영되면 True, 더 새 명령에 밀렸거나
+        실패하면 False.
+    read: 주어진 시각 뒤에 버스에서 받은 그 하위 기기의 값. 없으면 None.
+        실제 기기 상태라 클라우드 값보다 먼저 본다.
+    """
+
+    send: Callable[[float], Awaitable[bool]]
+    read: Callable[[float], Optional[str]]
 
 _VALUE_ALIASES = {"1": DEVICE_ON, "true": DEVICE_ON, "0": DEVICE_OFF, "false": DEVICE_OFF}
 
@@ -90,10 +106,8 @@ class CommaxAuthManager:
         self._authenticated = False
         self._verify_tasks: Dict[tuple, asyncio.Task] = {}
         self._latest_command: Dict[tuple, object] = {}
-        # 버스 명령이 대신한 클라우드 요청의 토큰. 잠금을 기다리던 그 요청은 보내지 않는다.
-        self._replaced_by_bus: set = set()
-        # 잠금을 기다리는 클라우드 요청 {토큰: 키}
-        self._waiting: Dict[object, tuple] = {}
+        # 마지막 명령 POST 를 실제로 보내기 시작한 시각. 인증을 기다린 시간은 넣지 않는다.
+        self._post_started = 0.0
         self._command_lock = asyncio.Lock()
         self._closed = False
 
@@ -288,9 +302,16 @@ class CommaxAuthManager:
         return devices
 
     async def send_device_command(
-        self, device_data: Dict, *, extra_light_off_retry: bool = False
+        self,
+        device_data: Dict,
+        *,
+        extra_light_off_retry: bool = False,
+        backup: Optional[BusBackup] = None,
     ) -> bool:
-        """디바이스 제어 명령을 전송하고, 반영 여부는 백그라운드에서 확인한다."""
+        """디바이스 제어 명령을 클라우드로 보내고, 반영 여부는 백그라운드에서 확인한다.
+
+        backup 이 있으면 클라우드가 명령을 받지 않거나 반영하지 못했을 때 한 번 버스로 보낸다.
+        """
         root = device_data.get("rootUuid")
         subs = device_data.get("subDevice", [])
         key = (root, tuple(sub.get("subUuid") for sub in subs))
@@ -303,68 +324,54 @@ class CommaxAuthManager:
                     self._latest_command[other] = None
 
         # 전송을 직렬화해 재전송 중인 이전 명령이 새 명령보다 늦게 나가지 않게 한다
-        self._waiting[token] = key
-        try:
-            await self._command_lock.acquire()
-        except BaseException:
-            # 기다리다 취소됐다. 기록을 남기지 않는다.
-            self._replaced_by_bus.discard(token)
-            raise
-        finally:
-            self._waiting.pop(token, None)
-        try:
+        async with self._command_lock:
             if self._closed:
-                return False
-            # 잠금을 기다리는 사이 버스로 보낸 더 새 명령이 이 요청을 대신했다.
-            # 요청마다 따로 기록해서, 뒤에 온 다른 요청이 표시를 덮어써도 살아나지 않는다.
-            # (클라우드 명령끼리는 예전처럼 순서대로 보낸다.)
-            if token in self._replaced_by_bus:
-                self._replaced_by_bus.discard(token)
                 return False
             for pending in list(self._verify_tasks):
                 if pending == key or (turning_off and pending[0] == root):
                     self._verify_tasks.pop(pending).cancel()
-            success = await self._post_command(device_data)
-        finally:
-            self._command_lock.release()
-            self._replaced_by_bus.discard(token)
-
-        if success and self._latest_command.get(key) is token and not self._closed:
-            task = asyncio.create_task(
-                self._verify_command(device_data, key, token, extra_light_off_retry)
+            self._post_started = time.monotonic()
+            # 백업이 있을 때만 응답을 오래 기다리지 않는다. 없으면 예전처럼 기다린다.
+            success = await self._post_command(
+                device_data, timeout=COMMAND_TIMEOUT if backup is not None else None
             )
-            self._verify_tasks[key] = task
-            task.add_done_callback(lambda done: self._forget_verify(key, done))
-        return success
+            posted_at = self._post_started
 
-    def cancel_pending(self, root_uuid: str, sub_uuid: Optional[str], *, turning_off: bool) -> None:
-        """버스로 새 명령을 보내기 전에, 그 명령이 대신하는 클라우드 재전송을 멈춘다.
-
-        같은 하위 기기의 재전송만 멈춘다. 끄는 명령이면 send_device_command 처럼 그 기기의
-        다른 재전송(모드·풍량·온도)도 멈춘다.
-        """
-        def replaced(key: tuple) -> bool:
-            return key[0] == root_uuid and (turning_off or sub_uuid in key[1])
-
-        for key in self._latest_command:
-            if replaced(key):
-                self._latest_command[key] = None
-        # 잠금을 기다리는 요청만 기록한다. 끝난 요청은 기록할 필요가 없고, 기록하면 쌓이기만 한다.
-        for token, key in self._waiting.items():
-            if replaced(key):
-                self._replaced_by_bus.add(token)
-        for key in list(self._verify_tasks):
-            if replaced(key):
-                self._verify_tasks.pop(key).cancel()
+        if not success:
+            # 클라우드가 받지 않은 명령은 클라우드로 다시 보내지 않는다(예전과 같다). 버스로 한 번 보낸다.
+            if backup is None or self._latest_command.get(key) is not token:
+                return False
+            return await self._fall_back(device_data, key, token, backup, posted_at)
+        if self._latest_command.get(key) is not token or self._closed:
+            return True
+        task = asyncio.create_task(
+            self._verify_command(
+                device_data, key, token, extra_light_off_retry, backup, posted_at, time.monotonic()
+            )
+        )
+        self._verify_tasks[key] = task
+        task.add_done_callback(lambda done: self._forget_verify(key, done))
+        return True
 
     def _forget_verify(self, key: tuple, task: asyncio.Task) -> None:
         if self._verify_tasks.get(key) is task:
             del self._verify_tasks[key]
 
     async def _verify_command(
-        self, device_data: Dict, key: tuple, token: object, extra_light_off_retry: bool
+        self,
+        device_data: Dict,
+        key: tuple,
+        token: object,
+        extra_light_off_retry: bool,
+        backup: Optional[BusBackup] = None,
+        posted_at: float = 0.0,
+        sent_at: float = 0.0,
     ) -> None:
         """서버가 수락한 명령이 기기에 반영되지 않았으면 다시 보낸다.
+
+        반영 여부는 클라우드가 받은 뒤의 버스 값이 있으면 그것으로, 없으면 클라우드 기기 목록으로 본다.
+        버스 백업이 있으면 반영되지 않았거나 확인할 수 없을 때 버스로 한 번 보낸다. 반영되지 않았는데
+        버스도 실패하면 클라우드로 다시 보낸다. 확인할 수 없으면 클라우드로는 다시 보내지 않는다.
 
         shortcut: 확인 전(대기 시간 안)에 벽 스위치로 되돌린 경우와 명령 누락을 구분하지 못해
         다시 보낸다. 기기 이벤트 순서를 알 수 있게 되면 그때 구분한다.
@@ -372,14 +379,25 @@ class CommaxAuthManager:
         delays = [COMMAND_VERIFY_DELAY] * COMMAND_RETRY_COUNT
         if extra_light_off_retry:
             delays.append(COMMAND_LATE_RETRY_DELAY)
+        bus_tried = backup is None
         for attempt, delay in enumerate(delays, 1):
             await asyncio.sleep(delay)
+            unreadable = False
             try:
-                applied = _command_applied(await self.get_device_list(), device_data)
-            except Exception as err:  # 백그라운드 작업 경계: 확인할 수 없으면 재전송하지 않는다
+                applied = await self._applied(device_data, backup, sent_at)
+            except Exception as err:  # 백그라운드 작업 경계
                 _LOGGER.debug("명령 반영 확인 실패: %s", err)
-                return
+                applied, unreadable = None, True
             if applied:
+                return
+            if not bus_tried:
+                bus_tried = True
+                if await self._fall_back(device_data, key, token, backup, posted_at):
+                    return
+                if applied is None:
+                    # 확인할 수 없으면 클라우드로는 다시 보내지 않는다(예전과 같다).
+                    return
+            if unreadable:
                 return
             if applied is None:
                 continue
@@ -393,7 +411,9 @@ class CommaxAuthManager:
                     len(delays),
                     device_data.get("nickname"),
                 )
+                self._post_started = time.monotonic()
                 accepted = await self._post_command(device_data)
+                posted_at, sent_at = self._post_started, time.monotonic()
                 if not accepted and (not extra_light_off_retry or attempt < len(delays)):
                     return
 
@@ -401,7 +421,7 @@ class CommaxAuthManager:
             return
         await asyncio.sleep(COMMAND_VERIFY_DELAY)
         try:
-            applied = _command_applied(await self.get_device_list(), device_data)
+            applied = await self._applied(device_data, backup, sent_at)
         except Exception as err:
             _LOGGER.debug("마지막 재전송 반영 확인 실패: %s", err)
             applied = None
@@ -419,7 +439,56 @@ class CommaxAuthManager:
                 device_data.get("nickname"),
             )
 
-    async def _post_command(self, device_data: Dict) -> bool:
+    async def _applied(
+        self, device_data: Dict, backup: Optional[BusBackup], sent_at: float
+    ) -> Optional[bool]:
+        """명령 값이 기기에 반영됐는지. 보낸 뒤 받은 버스 값이 있으면 그것을, 없으면 클라우드 목록을 본다."""
+
+        def bus_applied() -> Optional[bool]:
+            value = backup.read(sent_at) if backup is not None else None
+            if value is None:
+                return None
+            return all(_normalize(value) == _normalize(sub.get("value")) for sub in device_data.get("subDevice", []))
+
+        if (applied := bus_applied()) is not None:
+            return applied
+        try:
+            cloud = _command_applied(await self.get_device_list(), device_data)
+        except Exception:
+            # 목록을 못 읽었어도 그사이 버스 값이 들어왔으면 그것이 실제 상태다.
+            if (applied := bus_applied()) is None:
+                raise
+            return applied
+        # 목록을 기다리는 사이 버스 값이 들어왔으면 그것이 실제 상태다.
+        bus = bus_applied()
+        return cloud if bus is None else bus
+
+    async def _fall_back(
+        self, device_data: Dict, key: tuple, token: object, backup: BusBackup, posted_at: float
+    ) -> bool:
+        """버스로 보낸다. 반영되면 True.
+
+        더 새 명령이 왔으면 보내지 않고 True(더 할 일이 없다). 닫혔으면 보내지 않고 False.
+        """
+        if self._closed:
+            return False
+        if self._latest_command.get(key) is not token:
+            return True
+        _LOGGER.warning("클라우드가 명령을 처리하지 못해 버스로 보냅니다: %s", device_data.get("nickname"))
+        return await backup.send(posted_at)
+
+    async def _post_command(self, device_data: Dict, timeout: Optional[float] = None) -> bool:
+        """디바이스 제어 명령 1회 전송. timeout 을 주면 그보다 늦은 응답은 실패로 본다."""
+        if timeout is None:
+            return await self._post_command_once(device_data)
+        try:
+            async with asyncio.timeout(timeout):
+                return await self._post_command_once(device_data)
+        except TimeoutError:
+            _LOGGER.warning("API 명령 응답이 %s초 안에 오지 않았습니다", timeout)
+            return False
+
+    async def _post_command_once(self, device_data: Dict) -> bool:
         """디바이스 제어 명령 1회 전송"""
         _LOGGER.debug("API 명령 전송 시작 - device: %s", device_data.get('nickname', 'Unknown'))
 
@@ -447,6 +516,7 @@ class CommaxAuthManager:
                 }
             }
 
+            self._post_started = time.monotonic()
             async with self._session.post(
                 COMMAND_URL, json=command_data, headers=headers
             ) as response:

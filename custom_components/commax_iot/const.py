@@ -69,6 +69,10 @@ TOKEN_EXPIRE_BUFFER = 60  # 만료 1분 전 재인증 시도
 COMMAND_VERIFY_DELAY = 5  # 전송 후 반영 여부를 확인하기까지 대기 (초)
 COMMAND_RETRY_COUNT = 2  # 반영되지 않았을 때 재전송 횟수
 COMMAND_LATE_RETRY_DELAY = 7  # 초
+# 명령이 받아들여진 뒤 이 시간 동안은 엔티티가 "이미 그 값" 이라며 다음 명령을 건너뛸지 판단할 때
+# 보이는 값 대신 그 명령 값을 쓴다 (초). 표시에는 쓰지 않는다.
+COMMAND_SETTLE_SECONDS = 15
+COMMAND_TIMEOUT = 10  # 클라우드 명령 응답을 기다리는 시간 (초). 넘으면 버스로 보낸다
 
 # 플랫폼 목록
 PLATFORMS = ["climate", "switch", "fan", "sensor"]

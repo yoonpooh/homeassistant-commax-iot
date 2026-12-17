@@ -25,6 +25,7 @@ from .device import (
     build_device_command,
     find_subdevice,
     get_current_subdevice,
+    planned_value,
     schedule_refresh,
     build_set_command,
     update_subdevice_value,
@@ -182,6 +183,15 @@ class CommaxFan(CoordinatorEntity, FanEntity):
 
         return str(value).lower() in {DEVICE_ON, "on", "1", "true"}
 
+    def _planned(self, subdevice: Optional[dict]) -> Optional[str]:
+        """명령을 건너뛸지 판단할 값. 방금 받아들여진 명령이 있으면 그 값 (planned_value 참고)."""
+        value = planned_value(self.coordinator, self._root_uuid, subdevice)
+        return None if value is None else str(value)
+
+    def _planned_on(self) -> bool:
+        value = self._planned(self._switch_subdevice)
+        return value is not None and value.lower() in {DEVICE_ON, "on", "1", "true"}
+
     def _get_current_mode(self) -> Optional[str]:
         """현재 모드 반환"""
         value = self._get_subdevice_value(self._mode_subdevice)
@@ -257,17 +267,16 @@ class CommaxFan(CoordinatorEntity, FanEntity):
                     self._nickname,
                 )
 
-            if target_mode != self._get_current_mode():
+            if target_mode != self._planned(self._mode_subdevice):
                 payloads.append(build_set_command(self._mode_subdevice, target_mode))
 
         if self._speed_subdevice and self._speed_options:
             target_speed = None
             if percentage is not None:
                 target_speed = self._percentage_to_speed(percentage)
-            if (
-                target_speed
-                and target_speed != self._get_current_speed()
-            ):
+            # 풍량은 지금 값과 같아 보여도 보낸다. 보이는 값은 기기가 아직 바뀌기 전이거나, 백업을
+            # 기다리는 이전 명령이 있을 수 있다. 같은 값을 한 번 더 보내는 건 해가 없고 이전 명령을 무효로 한다.
+            if target_speed:
                 payloads.append(build_set_command(self._speed_subdevice, target_speed))
 
         await self._send_command(payloads)
@@ -304,16 +313,9 @@ class CommaxFan(CoordinatorEntity, FanEntity):
             )
             return
 
-        if target_speed == self._get_current_speed() and self.is_on:
-            _LOGGER.debug(
-                "이미 동일한 환기 속도(%s)입니다: %s",
-                target_speed,
-                self._nickname,
-            )
-            return
-
+        # 지금 값과 같아 보여도 보낸다 (async_turn_on 참고).
         payloads = []
-        if not self.is_on:
+        if not self._planned_on():
             payloads.append(build_set_command(self._switch_subdevice, DEVICE_ON))
             if self._mode_subdevice:
                 payloads.append(build_set_command(self._mode_subdevice, FAN_DEFAULT_MODE))
@@ -339,10 +341,10 @@ class CommaxFan(CoordinatorEntity, FanEntity):
             return
 
         payloads = []
-        if not self.is_on:
+        if not self._planned_on():
             payloads.append(build_set_command(self._switch_subdevice, DEVICE_ON))
 
-        if self._get_current_mode() != FAN_DEFAULT_MODE:
+        if self._planned(self._mode_subdevice) != FAN_DEFAULT_MODE:
             payloads.append(build_set_command(self._mode_subdevice, FAN_DEFAULT_MODE))
 
         if payloads:
@@ -359,19 +361,20 @@ class CommaxFan(CoordinatorEntity, FanEntity):
             return
 
         success_all = True
+        # 백업은 잠금 밖에서 바로 만든다. 그래야 잠금을 기다리는 새 명령이 이전 명령의 버스 전송을 멈춘다.
+        backups = [self._bus_backup(payload) for payload in subdevice_payloads]
 
         # 켜기 묶음의 뒤쪽 명령이 나중에 온 끄기보다 늦게 나가지 않게 한다
         if self._command_lock is None:
             self._command_lock = asyncio.Lock()
         async with self._command_lock:
-            if await self._send_local(subdevice_payloads):
-                self.async_write_ha_state()
-                return
-            for payload in subdevice_payloads:
+            for payload, backup in zip(subdevice_payloads, backups):
                 device_data = build_device_command(self._device_data, self._nickname, payload)
 
                 _LOGGER.debug("전송할 환기 명령 데이터: %s", device_data)
-                success = await self._auth_manager.send_device_command(device_data)
+                success = await self._auth_manager.send_device_command(
+                    device_data, backup=backup
+                )
 
                 if success:
                     update_subdevice_value(
@@ -386,20 +389,11 @@ class CommaxFan(CoordinatorEntity, FanEntity):
 
         schedule_refresh(self.coordinator)
 
-    async def _send_local(self, subdevice_payloads: list[dict]) -> bool:
-        """전원과 풍량 명령을 버스로 보낸다. 모두 반영되면 True.
-
-        버스로는 모드를 바꿀 수 없어 모드 명령은 건너뛴다. 버스로 켜면 월패드에는 수동으로 표시된다.
-        """
-        payloads = [p for p in subdevice_payloads if p.get("sort") != SUBDEVICE_FAN_MODE]
-        if not payloads:
-            return False
-        for payload in payloads:
-            if not await self.coordinator.async_set_local(
-                self._root_uuid, payload.get("sort"), payload.get("value")
-            ):
-                return False
-        return True
+    def _bus_backup(self, payload: dict):
+        """전원·풍량 명령의 버스 백업. 모드는 버스로 못 바꾼다."""
+        if payload.get("sort") == SUBDEVICE_FAN_MODE:
+            return None
+        return self.coordinator.bus_backup(self._root_uuid, payload.get("sort"), payload.get("value"))
 
     @callback
     def _handle_coordinator_update(self) -> None:
