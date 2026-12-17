@@ -210,6 +210,33 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(posted, ["off"])
         self.assertEqual((manager._replaced_by_bus, manager._waiting), (set(), {}))
 
+    async def test_every_waiting_request_is_replaced_and_cleaned_up(self) -> None:
+        # 같은 하위 기기 요청 둘(23.5, 24.5)이 기다리는 중 버스가 25도를 보냈다. 둘 다 나가면 안 된다.
+        manager = CommaxAuthManager.__new__(CommaxAuthManager)
+        manager._latest_command, manager._verify_tasks, manager._replaced_by_bus = {}, {}, set()
+        manager._waiting = {}
+        manager._command_lock = asyncio.Lock()
+        manager._closed = False
+        posted = []
+
+        async def post(data):
+            posted.append(data["subDevice"][0]["value"])
+            return False
+
+        manager._post_command = post
+        command = lambda value: {"rootUuid": "h", "subDevice": [{"subUuid": "h-set", "value": value}]}
+        await manager._command_lock.acquire()
+        first = asyncio.create_task(manager.send_device_command(command("23.5")))
+        second = asyncio.create_task(manager.send_device_command(command("24.5")))
+        cancelled = asyncio.create_task(manager.send_device_command(command("22.5")))
+        await asyncio.sleep(0)
+        manager.cancel_pending("h", "h-set", turning_off=False)
+        cancelled.cancel()
+        manager._command_lock.release()
+        await asyncio.gather(first, second, cancelled, return_exceptions=True)
+        self.assertEqual(posted, [])
+        self.assertEqual((manager._replaced_by_bus, manager._waiting), (set(), {}))
+
     async def test_command_after_control_off_still_supersedes(self) -> None:
         # 켜기가 버스에서 기다리는 사이 제어가 꺼지고 끄기가 클라우드로 갔다. 켜기는 클라우드로 가면 안 된다.
         devices = {"a": light("a", "전등01", "off")}

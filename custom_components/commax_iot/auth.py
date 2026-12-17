@@ -306,6 +306,10 @@ class CommaxAuthManager:
         self._waiting[token] = key
         try:
             await self._command_lock.acquire()
+        except BaseException:
+            # 기다리다 취소됐다. 기록을 남기지 않는다.
+            self._replaced_by_bus.discard(token)
+            raise
         finally:
             self._waiting.pop(token, None)
         try:
