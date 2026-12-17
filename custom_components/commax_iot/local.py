@@ -1,6 +1,6 @@
 """RS485-TCP 브리지(EW11 등)에서 월패드 버스를 듣는 연결.
 
-읽기만 한다. 연결의 쓰기 쪽은 닫을 때만 쓴다.
+기본은 듣기만 한다. 로컬 제어를 켠 경우에만 `set_light` 가 조명 제어 프레임을 쓴다.
 """
 from __future__ import annotations
 
@@ -11,7 +11,15 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from .rs485 import BusAddress, BusMonitor, BusReading, FrameSplitter, Kind
+from .rs485 import (
+    RESPONSE_BIT,
+    BusAddress,
+    BusMonitor,
+    BusReading,
+    FrameSplitter,
+    Kind,
+    light_command,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,6 +31,24 @@ RECONNECT_MAX = 60
 PROBE_SECONDS = 10
 # 버스 값이 이 시간 안에 들어왔으면 클라우드 값보다 믿는다. 조회 두 바퀴.
 FRESH_SECONDS = 15
+
+# 로컬 제어. 값은 EW11 실험(2026-12-17)에서 오동작 없이 249프레임을 보낸 조건을 따른다.
+SEND_DELAY = 0.020  # 빈 칸 조회 프레임을 받은 뒤 보내기까지
+SEND_TIMEOUT = 10  # 보낼 빈 칸을 기다리는 최대 시간
+CONFIRM_SECONDS = 9  # 반영 확인. 월패드가 한 바퀴(약 7.5초) 조회하는 동안 기다린다
+MAX_SENDS = 4  # 첫 전송과 재전송 3번
+
+
+class LocalControlError(Exception):
+    """로컬 제어를 할 수 없다. 클라우드로 보내면 된다."""
+
+
+class LocalAnomalyError(Exception):
+    """명령을 보내는 동안 다른 조명이 바뀌었다. 로컬 제어를 끈다."""
+
+    def __init__(self, changed: dict[int, tuple[str, str]]) -> None:
+        super().__init__(changed)
+        self.changed = changed
 
 
 def classify_probe(received: int, frames: int, dropped_bytes: int) -> Optional[str]:
@@ -110,6 +136,16 @@ class LocalBusClient:
         self.recent_changes: deque[tuple[float, BusReading]] = deque(maxlen=10)
         self._known: set[BusAddress] = set()
         self._on_reading = on_reading
+        # 로컬 제어
+        self.control_enabled = False
+        self.protected_on: frozenset[int] = frozenset()
+        self.send_delay = SEND_DELAY
+        self._writer = None
+        self._outbox: Optional[tuple[bytes, asyncio.Future]] = None
+        self._control_lock = asyncio.Lock()
+        self._watch_task: Optional[asyncio.Task] = None
+        # 명령을 돌려준 뒤에 찾은 오동작을 알린다. (조명 번호, 오류)
+        self.on_anomaly: Optional[Callable[[int, "LocalAnomalyError"], None]] = None
 
     def fresh_reading(self, address: BusAddress) -> Optional[BusReading]:
         """최근 FRESH_SECONDS 안에 받은 값만 돌려준다."""
@@ -128,6 +164,7 @@ class LocalBusClient:
             else:
                 self.connected = True
                 _LOGGER.info("RS485 브리지 %s:%s 연결됨", self.host, self.port)
+                self._writer = writer
                 try:
                     if await self._listen(reader):
                         delay = RECONNECT_MIN
@@ -135,6 +172,7 @@ class LocalBusClient:
                     _LOGGER.warning("RS485 브리지 수신 오류: %s", err)
                 finally:
                     self.connected = False
+                    self._writer = None
                     await _close(writer)
             await asyncio.sleep(delay)
             delay = min(delay * 2, RECONNECT_MAX)
@@ -145,16 +183,140 @@ class LocalBusClient:
         while data := await reader.read(READ_SIZE):
             for frame in self.splitter.feed(data):
                 got_frame = True
-                now = self.last_frame_at = time.monotonic()
-                reading = self.monitor.handle(frame, now)
-                if reading is None:
-                    continue
-                if reading.address in self._known:
-                    self.recent_changes.append((now, reading))
-                self._known.add(reading.address)
-                if self._on_reading is not None:
-                    self._on_reading(reading)
+                self._handle_frame(frame)
         return got_frame
+
+    def _handle_frame(self, frame: bytes) -> None:
+        now = self.last_frame_at = time.monotonic()
+        reading = self.monitor.handle(frame, now)
+        if (
+            self._outbox is not None
+            and not frame[0] & RESPONSE_BIT
+            and frame[:3] in self.monitor.send_slots()
+        ):
+            asyncio.get_running_loop().call_later(self.send_delay, self._flush_outbox)
+        if reading is None:
+            return
+        if reading.address in self._known:
+            self.recent_changes.append((now, reading))
+        self._known.add(reading.address)
+        if self._on_reading is not None:
+            self._on_reading(reading)
+
+    def _flush_outbox(self) -> None:
+        if self._outbox is None or self._writer is None:
+            return
+        frame, sent = self._outbox
+        self._outbox = None
+        self._writer.write(frame)
+        if not sent.done():
+            sent.set_result(None)
+
+    def light_states(self) -> dict[int, str]:
+        """신선한 조명 상태 {번호: on|off}."""
+        return {
+            address.number: reading.values["switchBinary"]
+            for address in list(self.monitor.readings)
+            if address.kind is Kind.LIGHT and (reading := self.fresh_reading(address)) is not None
+        }
+
+    async def set_light(self, number: int, on: bool) -> bool:
+        """조명을 버스로 켜거나 끈다. 반영되면 True, 끝내 반영되지 않으면 False.
+
+        한 번에 명령 하나만 보낸다. 반영은 우리가 조회해서 확인하지 않고 월패드의
+        정기 조회 응답으로 확인한다. 그사이 다른 조명이 바뀌면 로컬 제어를 끄고
+        LocalAnomalyError 를 낸다.
+
+        다른 조명의 오동작은 월패드가 그 조명을 다시 조회해야(최대 약 7.5초) 보인다.
+        그래서 결과를 돌려준 뒤에도 모든 조명이 한 번씩 다시 조회될 때까지 뒤에서
+        지켜보고, 그동안 다음 명령은 기다린다. 이때 찾은 오동작은 `on_anomaly` 로 알린다.
+        """
+        if not self.control_enabled or self._writer is None:
+            raise LocalControlError("로컬 제어가 꺼져 있거나 브리지에 연결되지 않았습니다")
+        frame = light_command(number, on, self.protected_on)
+        target = "on" if on else "off"
+        await self._control_lock.acquire()
+        watching = False
+        try:
+            before = self.light_states()
+            if number not in before:
+                raise LocalControlError(f"{number}번 조명의 최근 상태를 버스에서 받지 못했습니다")
+            if before[number] == target:
+                return True
+            first_sent_at = None
+            try:
+                for attempt in range(MAX_SENDS):
+                    if not await self._send(frame):
+                        raise LocalControlError("명령을 보낼 빈 칸을 찾지 못했습니다")
+                    first_sent_at = first_sent_at or time.monotonic()
+                    applied = await self._wait_for(number, target)
+                    self._check_others(before, number)
+                    if applied:
+                        _LOGGER.info("버스로 %s번 조명 %s (전송 %d회)", number, target, attempt + 1)
+                        return True
+                    _LOGGER.warning(
+                        "버스 명령이 반영되지 않아 다시 보냅니다 (%d/%d): %s번", attempt + 1, MAX_SENDS, number
+                    )
+                return False
+            finally:
+                self._outbox = None
+                if first_sent_at is not None and self.control_enabled:
+                    self._watch_task = asyncio.create_task(
+                        self._watch_after(before, number, first_sent_at)
+                    )
+                    watching = True
+        finally:
+            if not watching:
+                self._control_lock.release()
+
+    async def _watch_after(self, before: dict[int, str], number: int, since: float) -> None:
+        """명령 뒤 모든 조명이 다시 조회될 때까지 기다렸다가 다른 조명이 바뀌었는지 본다."""
+        try:
+            deadline = time.monotonic() + CONFIRM_SECONDS
+            while time.monotonic() < deadline and any(
+                self.monitor.seen_at.get(BusAddress(Kind.LIGHT, other), 0) <= since
+                for other in before
+                if other != number
+            ):
+                await asyncio.sleep(0.05)
+            try:
+                self._check_others(before, number)
+            except LocalAnomalyError as err:
+                if self.on_anomaly is not None:
+                    self.on_anomaly(number, err)
+        finally:
+            self._control_lock.release()
+
+    async def _send(self, frame: bytes) -> bool:
+        sent = asyncio.get_running_loop().create_future()
+        self._outbox = (frame, sent)
+        try:
+            await asyncio.wait_for(sent, SEND_TIMEOUT)
+        except asyncio.TimeoutError:
+            return False
+        return True
+
+    async def _wait_for(self, number: int, target: str) -> bool:
+        deadline = time.monotonic() + CONFIRM_SECONDS
+        address = BusAddress(Kind.LIGHT, number)
+        while time.monotonic() < deadline:
+            reading = self.monitor.readings.get(address)
+            if reading is not None and reading.values.get("switchBinary") == target:
+                return True
+            await asyncio.sleep(0.05)
+        return False
+
+    def _check_others(self, before: dict[int, str], number: int) -> None:
+        now = self.light_states()
+        changed = {
+            other: (state, now[other])
+            for other, state in before.items()
+            if other != number and other in now and now[other] != state
+        }
+        if changed:
+            self.control_enabled = False
+            _LOGGER.error("버스 명령 중 다른 조명이 바뀌어 로컬 제어를 끕니다: %s", changed)
+            raise LocalAnomalyError(changed)
 
     def diagnostics(self) -> dict:
         age = None if self.last_frame_at is None else round(time.monotonic() - self.last_frame_at, 1)
@@ -167,6 +329,9 @@ class LocalBusClient:
             "dropped_bytes": self.splitter.dropped_bytes,
             "discovered": {kind.value: numbers for kind, numbers in self.monitor.discovered().items()},
             "silent_slots": self.monitor.silent_slots(),
+            "send_slots": sorted(slot.hex() for slot in self.monitor.send_slots()),
+            "control_enabled": self.control_enabled,
+            "protected_on": sorted(self.protected_on),
             "readings": {
                 f"{address.kind.value}:{address.number}": dict(reading.values)
                 for address, reading in sorted(

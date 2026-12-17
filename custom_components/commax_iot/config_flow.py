@@ -13,9 +13,11 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .auth import CommaxApiError, CommaxAuthManager, CommaxAuthenticationError
 from .const import (
+    CONF_LOCAL_CONTROL,
     CONF_LOCAL_HOST,
     CONF_LOCAL_MAP,
     CONF_LOCAL_PORT,
+    CONF_LOCAL_PROTECTED_ON,
     CONF_LOCAL_TRANSPORT,
     CONF_MOBILE_UUID,
     CONF_RESOURCE_NO,
@@ -67,7 +69,25 @@ def _validate_local_options(user_input: dict) -> dict:
         raise LocalOptionError("local_invalid_port") from err
     if not 1 <= port <= 65535:
         raise LocalOptionError("local_invalid_port")
-    return {CONF_LOCAL_TRANSPORT: LOCAL_TRANSPORT_TCP, CONF_LOCAL_HOST: host, CONF_LOCAL_PORT: port}
+    return {
+        CONF_LOCAL_TRANSPORT: LOCAL_TRANSPORT_TCP,
+        CONF_LOCAL_HOST: host,
+        CONF_LOCAL_PORT: port,
+        CONF_LOCAL_CONTROL: bool(user_input.get(CONF_LOCAL_CONTROL, False)),
+        CONF_LOCAL_PROTECTED_ON: _parse_protected(user_input.get(CONF_LOCAL_PROTECTED_ON, "")),
+    }
+
+
+def _parse_protected(text) -> list[int]:
+    """'6, 8' 같은 입력을 조명 번호 목록으로 바꾼다."""
+    numbers = set()
+    for part in re.split(r"[\s,]+", str(text or "").strip()):
+        if not part:
+            continue
+        if not part.isdigit() or not 1 <= int(part) <= 15:
+            raise LocalOptionError("local_invalid_protected")
+        numbers.add(int(part))
+    return sorted(numbers)
 
 
 _KIND_LABELS = {
@@ -279,6 +299,15 @@ class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
                     vol.Optional(
                         CONF_LOCAL_PORT, default=current.get(CONF_LOCAL_PORT, DEFAULT_LOCAL_PORT)
                     ): int,
+                    vol.Optional(
+                        CONF_LOCAL_CONTROL, default=bool(current.get(CONF_LOCAL_CONTROL, False))
+                    ): bool,
+                    vol.Optional(
+                        CONF_LOCAL_PROTECTED_ON,
+                        default=", ".join(str(n) for n in current.get(CONF_LOCAL_PROTECTED_ON, []))
+                        if isinstance(current.get(CONF_LOCAL_PROTECTED_ON, []), list)
+                        else str(current.get(CONF_LOCAL_PROTECTED_ON)),
+                    ): str,
                 }
             ),
             errors=errors,

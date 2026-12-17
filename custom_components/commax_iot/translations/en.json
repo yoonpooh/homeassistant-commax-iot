@@ -39,12 +39,14 @@
       },
       "settings": {
         "title": "Commax IoT Options",
-        "description": "Configure the polling interval and the wallpad RS485 local connection. Use the local connection only if an RS485-to-TCP bridge such as EW11 is wired to the wallpad bus. On save, the bus is monitored for about 10 seconds to check the connection. The local connection only listens for now and does not control devices.",
+        "description": "Configure the polling interval and the wallpad RS485 local connection. Use the local connection only if an RS485-to-TCP bridge such as EW11 is wired to the wallpad bus. On save, the bus is monitored for about 10 seconds to check the connection. With bus control on, mapped lights are controlled over the bus first and fall back to the cloud. If another light changes during a command, bus control turns itself off.",
         "data": {
           "update_interval": "Update Interval (seconds)",
           "local_transport": "Local connection",
           "local_host": "Bridge IP address",
-          "local_port": "Bridge TCP port"
+          "local_port": "Bridge TCP port",
+          "local_control": "Control lights over the bus (experimental)",
+          "local_protected_on": "Light numbers never turned on over the bus (e.g. 6, 8)"
         }
       },
       "local_map": {
@@ -63,7 +65,8 @@
       "local_cannot_connect": "Cannot connect to the bridge. Check the IP, port and bridge power.",
       "local_no_data": "Connected, but no data arrived. Check the wallpad wiring and the bridge serial settings.",
       "local_bad_frames": "Data arrived but could not be decoded. Check the baud rate (9600) and 8N1 settings. The wallpad model may be unsupported.",
-      "local_duplicate_number": "The same bus number cannot be given to two devices."
+      "local_duplicate_number": "The same bus number cannot be given to two devices.",
+      "local_invalid_protected": "Enter protected light numbers between 1 and 15, separated by commas."
     },
     "abort": {
       "local_not_running": "The local connection is off. Set up the bridge under 'Update interval and local connection' first.",

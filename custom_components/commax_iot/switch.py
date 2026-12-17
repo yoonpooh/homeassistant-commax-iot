@@ -168,7 +168,11 @@ class CommaxSwitch(CoordinatorEntity, SwitchEntity):
         await self._send_command(DEVICE_OFF)
 
     async def _send_command(self, value: str) -> None:
-        """디바이스 제어 명령 전송"""
+        """디바이스 제어 명령 전송. 버스 제어가 켜져 있으면 버스로 먼저 보낸다."""
+        if await self.coordinator.async_set_local(self._root_uuid, value):
+            self.async_write_ha_state()
+            return
+
         success = await self._auth_manager.send_device_command(
             build_device_command(
                 self._device_data, self._nickname, build_set_command(self._switch_subdevice, value)

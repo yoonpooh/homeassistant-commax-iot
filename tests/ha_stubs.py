@@ -29,6 +29,9 @@ def install_homeassistant_stubs() -> None:
     entity_registry = types.ModuleType("homeassistant.helpers.entity_registry")
     storage = types.ModuleType("homeassistant.helpers.storage")
     exceptions = types.ModuleType("homeassistant.exceptions")
+    persistent_notification = types.ModuleType("homeassistant.components.persistent_notification")
+    persistent_notification.async_create = lambda hass, message, title=None, notification_id=None: None
+    components.persistent_notification = persistent_notification
     entity = types.ModuleType("homeassistant.helpers.entity")
     entity_platform = types.ModuleType("homeassistant.helpers.entity_platform")
     update_coordinator = types.ModuleType("homeassistant.helpers.update_coordinator")
@@ -233,6 +236,7 @@ def install_homeassistant_stubs() -> None:
             "homeassistant.helpers.entity_registry": entity_registry,
             "homeassistant.helpers.storage": storage,
             "homeassistant.exceptions": exceptions,
+            "homeassistant.components.persistent_notification": persistent_notification,
             "homeassistant.helpers.entity": entity,
             "homeassistant.helpers.entity_platform": entity_platform,
             "homeassistant.helpers.update_coordinator": update_coordinator,

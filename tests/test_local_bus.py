@@ -134,14 +134,33 @@ class LocalOptionsTest(unittest.TestCase):
             _validate_local_options(
                 {"local_transport": "tcp", "local_host": " 192.168.1.150 ", "local_port": "8899"}
             ),
-            {"local_transport": "tcp", "local_host": "192.168.1.150", "local_port": 8899},
+            {
+                "local_transport": "tcp",
+                "local_host": "192.168.1.150",
+                "local_port": 8899,
+                "local_control": False,
+                "local_protected_on": [],
+            },
         )
+
+    def test_control_and_protected_lights(self) -> None:
+        options = _validate_local_options(
+            {
+                "local_transport": "tcp",
+                "local_host": "h",
+                "local_control": True,
+                "local_protected_on": "8, 6 6",
+            }
+        )
+        self.assertTrue(options["local_control"])
+        self.assertEqual(options["local_protected_on"], [6, 8])
 
     def test_errors(self) -> None:
         cases = {
             "local_host_required": {"local_transport": "tcp", "local_host": ""},
             "local_invalid_port": {"local_transport": "tcp", "local_host": "h", "local_port": 70000},
             "local_invalid_transport": {"local_transport": "serial"},
+            "local_invalid_protected": {"local_transport": "tcp", "local_host": "h", "local_protected_on": "6, 거실"},
         }
         for key, user_input in cases.items():
             with self.subTest(key=key):

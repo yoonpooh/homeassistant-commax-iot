@@ -2,6 +2,7 @@
 import logging
 from datetime import timedelta
 
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
@@ -11,9 +12,11 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .auth import CommaxApiError, CommaxAuthManager
 from .const import (
+    CONF_LOCAL_CONTROL,
     CONF_LOCAL_HOST,
     CONF_LOCAL_MAP,
     CONF_LOCAL_PORT,
+    CONF_LOCAL_PROTECTED_ON,
     CONF_LOCAL_TRANSPORT,
     CONF_MOBILE_UUID,
     CONF_RESOURCE_NO,
@@ -27,8 +30,8 @@ from .const import (
     PLATFORMS,
 )
 from .device import CLOUD_KINDS, overlay_values
-from .local import LocalBusClient
-from .rs485 import BusAddress, BusReading
+from .local import LocalAnomalyError, LocalBusClient, LocalControlError
+from .rs485 import BusAddress, BusReading, Kind, ProtectedDeviceError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -109,6 +112,9 @@ def _start_local_client(
         entry.options.get(CONF_LOCAL_PORT, DEFAULT_LOCAL_PORT),
         on_reading=coordinator.handle_local_reading,
     )
+    client.control_enabled = bool(entry.options.get(CONF_LOCAL_CONTROL, False))
+    client.on_anomaly = coordinator.handle_local_anomaly
+    client.protected_on = frozenset(int(n) for n in entry.options.get(CONF_LOCAL_PROTECTED_ON, []))
     entry.async_create_background_task(hass, client.run(), f"{DOMAIN}_local_bus")
     return client
 
@@ -177,3 +183,41 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         """맵핑된 기기의 버스 값이 바뀌면 엔티티를 바로 갱신한다."""
         if reading.address.number in self.local_map.values():
             self.async_update_listeners()
+
+    async def async_set_local(self, root_uuid: str, value: str) -> bool:
+        """맵핑된 조명을 버스로 제어한다. 버스로 처리하지 못하면 False 를 돌려 클라우드로 보내게 한다."""
+        client = self.local_client
+        device = (self.data or {}).get(root_uuid)
+        number = self.local_map.get(root_uuid)
+        if (
+            client is None
+            or not client.control_enabled
+            or not number
+            or device is None
+            or CLOUD_KINDS.get(device.get("commaxDevice")) is not Kind.LIGHT
+        ):
+            return False
+        try:
+            applied = await client.set_light(number, value == "on")
+        except (LocalControlError, ProtectedDeviceError) as err:
+            _LOGGER.info("버스로 처리하지 않고 클라우드로 보냅니다: %s", err)
+            return False
+        except LocalAnomalyError as err:
+            self.handle_local_anomaly(number, err)
+            return False
+        if applied:
+            self.async_update_listeners()
+        return applied
+
+    @callback
+    def handle_local_anomaly(self, number: int, err: LocalAnomalyError) -> None:
+        """버스 명령 중 다른 조명이 바뀌었다. 로컬 제어는 이미 꺼졌고 사용자에게 알린다."""
+        changed = ", ".join(f"{n}번 {old}→{new}" for n, (old, new) in sorted(err.changed.items()))
+        persistent_notification.async_create(
+            self.hass,
+            f"{number}번 조명을 버스로 제어하는 동안 다른 조명이 바뀌었습니다 ({changed}). "
+            "오동작일 수 있어 로컬 제어를 껐습니다. 벽 스위치를 누른 것이 아니라면 "
+            "통합 옵션에서 로컬 제어를 다시 켜기 전에 원인을 확인하세요.",
+            title="COMMAX 로컬 제어 중지",
+            notification_id=f"{DOMAIN}_local_anomaly",
+        )
