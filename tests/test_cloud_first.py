@@ -82,7 +82,7 @@ class SlowBus:
     def fresh_reading(self, address):
         return None
 
-    async def set_light(self, number, on, is_current):
+    async def set_light(self, number, on, is_current, since=None):
         self.waiting.set()
         await self.slot.wait()
         if not is_current():
@@ -259,6 +259,38 @@ class CloudFirstTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(first, second)
 
         self.assertEqual(server.commands, ["off", "24.5"])
+
+    async def test_device_missing_from_cloud_list_goes_to_the_bus_once(self) -> None:
+        server = FakeCommax(ignore=0)
+        server.listed = False
+        bus = backup(sent=False)
+
+        await self._manager(server).send_device_command(_command("on"), backup=bus)
+        await _settle()
+
+        bus.send.assert_awaited_once()
+        self.assertEqual(server.commands, ["on"])
+
+    async def test_bus_value_still_counts_after_the_bus_fails(self) -> None:
+        # 클라우드는 꺼짐에 멈춰 있고 버스는 계속 켜짐이다. 버스가 실패해도 클라우드 값을 믿으면 안 된다.
+        server = FakeCommax(ignore=0)
+        bus = backup(sent=False, bus_value="on")
+
+        await self._manager(server).send_device_command(_command("off"), backup=bus)
+        await _settle()
+
+        bus.send.assert_awaited_once()
+        self.assertEqual(server.commands, ["off", "off", "off"])
+
+    async def test_bus_value_that_arrives_during_the_cloud_check_wins(self) -> None:
+        server = FakeCommax(ignore=0)
+        values = iter([None, "on"])
+        bus = BusBackup(send=mock.AsyncMock(return_value=True), read=lambda since: next(values, "on"))
+
+        await self._manager(server).send_device_command(_command("off"), backup=bus)
+        await _settle()
+
+        bus.send.assert_awaited_once()
 
     async def test_fan_mode_has_no_bus_backup(self) -> None:
         entity = fan.CommaxFan.__new__(fan.CommaxFan)

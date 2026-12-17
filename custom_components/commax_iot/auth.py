@@ -359,9 +359,9 @@ class CommaxAuthManager:
     ) -> None:
         """서버가 수락한 명령이 기기에 반영되지 않았으면 다시 보낸다.
 
-        반영 여부는 버스 값이 있으면 버스 값으로, 없으면 클라우드 기기 목록으로 본다.
-        버스 백업이 있으면 처음 한 번은 클라우드 대신 버스로 보낸다. 버스도 실패하면
-        클라우드로 다시 보낸다.
+        반영 여부는 클라우드가 받은 뒤의 버스 값이 있으면 그것으로, 없으면 클라우드 기기 목록으로 본다.
+        버스 백업이 있으면 반영되지 않았거나 확인할 수 없을 때 버스로 한 번 보낸다. 반영되지 않았는데
+        버스도 실패하면 클라우드로 다시 보낸다. 확인할 수 없으면 클라우드로는 다시 보내지 않는다.
 
         shortcut: 확인 전(대기 시간 안)에 벽 스위치로 되돌린 경우와 명령 누락을 구분하지 못해
         다시 보낸다. 기기 이벤트 순서를 알 수 있게 되면 그때 구분한다.
@@ -369,25 +369,28 @@ class CommaxAuthManager:
         delays = [COMMAND_VERIFY_DELAY] * COMMAND_RETRY_COUNT
         if extra_light_off_retry:
             delays.append(COMMAND_LATE_RETRY_DELAY)
+        bus_tried = backup is None
         for attempt, delay in enumerate(delays, 1):
             await asyncio.sleep(delay)
+            unreadable = False
             try:
                 applied = await self._applied(device_data, backup, sent_at)
             except Exception as err:  # 백그라운드 작업 경계
                 _LOGGER.debug("명령 반영 확인 실패: %s", err)
-                # 확인할 수 없으면 클라우드로는 다시 보내지 않는다(예전과 같다). 버스로는 같은 값을
-                # 한 번 더 보내도 해가 없어 보낸다.
-                if backup is not None:
-                    await self._fall_back(device_data, key, token, backup)
-                return
+                applied, unreadable = None, True
             if applied:
+                return
+            if not bus_tried:
+                bus_tried = True
+                if await self._fall_back(device_data, key, token, backup):
+                    return
+                if applied is None:
+                    # 확인할 수 없으면 클라우드로는 다시 보내지 않는다(예전과 같다).
+                    return
+            if unreadable:
                 return
             if applied is None:
                 continue
-            if backup is not None:
-                if await self._fall_back(device_data, key, token, backup):
-                    return
-                backup = None
             async with self._command_lock:
                 # 잠금을 기다리는 사이 더 새로운 명령이 들어왔으면 보내지 않는다
                 if self._latest_command.get(key) is not token:
@@ -429,11 +432,21 @@ class CommaxAuthManager:
         self, device_data: Dict, backup: Optional[BusBackup], sent_at: float
     ) -> Optional[bool]:
         """명령 값이 기기에 반영됐는지. 보낸 뒤 받은 버스 값이 있으면 그것을, 없으면 클라우드 목록을 본다."""
-        bus_value = backup.read(sent_at) if backup is not None else None
-        if bus_value is not None:
-            subs = device_data.get("subDevice", [])
-            return all(_normalize(bus_value) == _normalize(sub.get("value")) for sub in subs)
-        return _command_applied(await self.get_device_list(), device_data)
+
+        def bus_applied() -> Optional[bool]:
+            value = backup.read(sent_at) if backup is not None else None
+            if value is None:
+                return None
+            return all(_normalize(value) == _normalize(sub.get("value")) for sub in device_data.get("subDevice", []))
+
+        if (applied := bus_applied()) is not None:
+            return applied
+        try:
+            cloud = _command_applied(await self.get_device_list(), device_data)
+        finally:
+            # 목록을 기다리는 사이 버스 값이 들어왔으면 그것이 실제 상태다.
+            bus = bus_applied()
+        return cloud if bus is None else bus
 
     async def _fall_back(
         self, device_data: Dict, key: tuple, token: object, backup: BusBackup

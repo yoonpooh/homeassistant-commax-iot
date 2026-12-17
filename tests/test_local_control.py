@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import pathlib
 import unittest
 
@@ -260,6 +261,23 @@ class LocalControlTest(unittest.IsolatedAsyncioTestCase):
         async with FakeBus(ALL_OFF) as bus:
             client = await self.start(bus)
             self.assertTrue(await client.set_light(3, False))
+            self.assertEqual(bus.commands, [])
+
+    async def test_backup_send_ignores_a_reading_from_before_the_command(self) -> None:
+        # 버스는 꺼짐을 기억하지만 그 뒤 클라우드가 켰다. 끄기 백업은 낡은 꺼짐을 보고 건너뛰면 안 된다.
+        async with FakeBus(ALL_OFF) as bus:
+            client = await self.start(bus)
+            since = time.monotonic()
+            bus.states[3] = 1
+            self.assertTrue(await client.set_light(3, False, since=since))
+            self.assertEqual([item for item, _ in bus.commands], [light_command(3, False, frozenset())])
+
+    async def test_backup_send_skips_when_target_is_seen_after_the_command(self) -> None:
+        async with FakeBus(ALL_OFF) as bus:
+            client = await self.start(bus)
+            since = time.monotonic()
+            await asyncio.sleep(0.3)  # 월패드가 3번을 다시 조회했다
+            self.assertTrue(await client.set_light(3, False, since=since))
             self.assertEqual(bus.commands, [])
 
     async def test_protected_light_is_never_turned_on(self) -> None:

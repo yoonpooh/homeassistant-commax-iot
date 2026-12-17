@@ -301,13 +301,18 @@ class LocalBusClient:
         return states
 
     async def set_light(
-        self, number: int, on: bool, is_current: Optional[Callable[[], bool]] = None
+        self,
+        number: int,
+        on: bool,
+        is_current: Optional[Callable[[], bool]] = None,
+        since: Optional[float] = None,
     ) -> bool:
         return await self.control(
             BusAddress(Kind.LIGHT, number),
             light_command(number, on, self.protected_on),
             {"switchBinary": "on" if on else "off"},
             is_current,
+            since,
         )
 
     async def control(
@@ -316,6 +321,7 @@ class LocalBusClient:
         frame: bytes,
         target: Mapping[str, str],
         is_current: Optional[Callable[[], bool]] = None,
+        since: Optional[float] = None,
     ) -> bool:
         """제어 프레임을 버스로 보낸다. `target` 값이 반영되면 True, 끝내 반영되지 않으면 False.
 
@@ -328,7 +334,22 @@ class LocalBusClient:
         지켜보고, 그동안 다음 명령은 기다린다. 이때 찾은 오동작은 `on_anomaly` 로 알린다.
 
         `is_current` 가 False 를 돌려주면(같은 기기에 더 새 명령이 왔으면) 더 보내지 않고 False.
+
+        `since`(time.monotonic) 를 주면 그 뒤에 받은 값만 "이미 반영됨" 으로 본다. 클라우드가
+        먼저 처리한 명령의 백업이면 그 전 값은 낡았을 수 있어서다. 빈 칸을 기다리는 사이 반영된
+        값이 들어와도 보내지 않고 True.
         """
+
+        def reached() -> bool:
+            return (
+                since is not None
+                and self.monitor.seen_at.get(address, 0) > since
+                and self._matches(address, target)
+            )
+
+        def needed() -> bool:
+            return (is_current is None or is_current()) and not reached()
+
         frame = bytes(frame)
         if len(frame) != 8:
             raise ValueError("제어 프레임은 8바이트 하나여야 합니다")
@@ -346,15 +367,19 @@ class LocalBusClient:
             before = self.control_states()
             if address not in before:
                 raise LocalControlError(f"{label}의 최근 상태를 버스에서 받지 못했습니다")
-            if self._matches(address, target):
+            if (since is None and self._matches(address, target)) or reached():
                 return True
             last_sent_at = None
             try:
                 for attempt in range(MAX_SENDS):
+                    if reached():
+                        return True
                     if is_current is not None and not is_current():
                         return False
-                    sent_at = await self._send(frame, is_current)
+                    sent_at = await self._send(frame, needed)
                     if sent_at is None:
+                        if reached():
+                            return True
                         if is_current is not None and not is_current():
                             return False
                         raise LocalControlError("명령을 보낼 빈 칸을 찾지 못했습니다")

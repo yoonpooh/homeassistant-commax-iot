@@ -107,20 +107,20 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await coordinator.bus_backup("a", "switchBinary", "off").send())
         self.assertEqual(client.set_light.await_args.args[:2], (1, False))
 
-    async def test_superseded_bus_send_counts_as_handled(self) -> None:
-        # 켜기가 버스에서 실패하는 사이 끄기가 왔다. 켜기는 더 할 일이 없다.
+    async def test_superseded_bus_send_reports_not_applied(self) -> None:
+        # 켜기가 버스에서 기다리는 사이 끄기가 왔다. 켜기는 반영되지 않았고 HA 에 켜짐으로 쓰면 안 된다.
         devices = {"a": light("a", "전등01", "off")}
         client = Mock(control_enabled=True)
         coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
         on = coordinator.bus_backup("a", "switchBinary", "on")
 
-        async def newer_command_arrives(number, value, is_current):
+        async def newer_command_arrives(number, value, is_current, since):
             coordinator.bus_backup("a", "switchBinary", "off")
             self.assertFalse(is_current())
             return False
 
         client.set_light = AsyncMock(side_effect=newer_command_arrives)
-        self.assertTrue(await on.send())
+        self.assertFalse(await on.send())
 
     def heater_coordinator(self):
         heater = {
@@ -139,7 +139,7 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         coordinator, client = self.heater_coordinator()
         off = coordinator.bus_backup("h", "thermostatMode", "off")
 
-        async def setpoint_arrives(address, frame, target, is_current):
+        async def setpoint_arrives(address, frame, target, is_current, since):
             coordinator.bus_backup("h", "thermostatSetpoint", "24")
             self.assertTrue(is_current())
             return False
@@ -152,7 +152,7 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         setpoint = coordinator.bus_backup("h", "thermostatSetpoint", "24")
         coordinator.bus_backup("h", "thermostatMode", "off")
         client.control = AsyncMock(return_value=True)
-        self.assertTrue(await setpoint.send())
+        self.assertFalse(await setpoint.send())
         client.control.assert_not_awaited()
 
     async def test_half_degree_setpoint_is_not_sent_on_the_bus(self) -> None:
@@ -162,19 +162,19 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         client.control.assert_not_awaited()
 
     async def test_command_after_control_off_still_supersedes(self) -> None:
-        # 켜기가 버스에서 기다리는 사이 제어가 꺼지고 끄기 명령이 시작됐다. 켜기는 더 할 일이 없다.
+        # 켜기가 버스에서 기다리는 사이 제어가 꺼지고 끄기 명령이 시작됐다. 켜기는 반영되지 않았다.
         devices = {"a": light("a", "전등01", "off")}
         client = Mock(control_enabled=True)
         coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
         on = coordinator.bus_backup("a", "switchBinary", "on")
 
-        async def control_turned_off_then_off_requested(number, value, is_current):
+        async def control_turned_off_then_off_requested(number, value, is_current, since):
             client.control_enabled = False
             self.assertFalse(await coordinator.bus_backup("a", "switchBinary", "off").send())
             return False
 
         client.set_light = AsyncMock(side_effect=control_turned_off_then_off_requested)
-        self.assertTrue(await on.send())
+        self.assertFalse(await on.send())
 
     def test_bus_value_is_read_only_after_the_given_time(self) -> None:
         devices = {"a": light("a", "전등01", "off")}

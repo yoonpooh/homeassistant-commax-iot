@@ -1,6 +1,7 @@
 """Commax IoT 통합 구성요소"""
 import asyncio
 import logging
+import time
 from datetime import timedelta
 
 from homeassistant.components import persistent_notification
@@ -245,6 +246,7 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         for key in [k for k in self._local_sequence if k[0] == root_uuid and turning_off] + [(root_uuid, sort)]:
             self._local_sequence[key] = self._local_sequence.get(key, 0) + 1
         sequence = self._local_sequence[(root_uuid, sort)]
+        started = time.monotonic()
 
         def current() -> bool:
             return self._local_sequence.get((root_uuid, sort)) == sequence
@@ -256,19 +258,22 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
             return reading.values.get(sort) if reading else None
 
         return BusBackup(
-            send=lambda: self._async_send_on_bus(root_uuid, sort, value, current),
+            send=lambda: self._async_send_on_bus(root_uuid, sort, value, current, started),
             read=read,
         )
 
-    async def _async_send_on_bus(self, root_uuid: str, sort: str, value: str, current) -> bool:
-        """맵핑된 기기의 하위 기기 값 하나를 버스로 바꾼다.
+    async def _async_send_on_bus(
+        self, root_uuid: str, sort: str, value: str, current, started: float
+    ) -> bool:
+        """맵핑된 기기의 하위 기기 값 하나를 버스로 바꾼다. 반영되면 True.
 
-        반영됐거나, 기다리는 사이 같은 기기에 더 새 명령이 와서 이 명령이 필요 없어지면 True.
+        기다리는 사이 같은 기기에 더 새 명령이 오면 False. 그 명령이 대신하므로 더 할 일은 없다.
+        started 뒤에 받은 버스 값만 "이미 반영됨" 으로 본다.
         """
         client = self.local_client
         address = self._local_address(root_uuid)
         if client is None or not client.control_enabled or address is None or not current():
-            return not current()
+            return False
 
         is_light = address.kind is Kind.LIGHT and sort == "switchBinary"
         try:
@@ -282,9 +287,9 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         try:
             if is_light:
                 # 조명 프레임은 켜기 금지 목록을 아는 set_light 가 만든다.
-                applied = await client.set_light(address.number, value == "on", current)
+                applied = await client.set_light(address.number, value == "on", current, started)
             else:
-                applied = await client.control(address, *command, current)
+                applied = await client.control(address, *command, current, started)
         except (LocalControlError, ProtectedDeviceError, ValueError) as err:
             _LOGGER.info("버스로 보내지 못했습니다: %s", err)
             applied = False
@@ -293,7 +298,7 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
             applied = False
         if not current():
             _LOGGER.info("같은 기기에 새 명령이 와서 이전 명령은 더 보내지 않습니다")
-            return True
+            return False
         if applied:
             self.async_update_listeners()
         return applied
