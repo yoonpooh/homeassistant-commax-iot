@@ -1,7 +1,6 @@
 """Commax IoT 통합 구성요소"""
 import asyncio
 import logging
-import time
 from datetime import timedelta
 
 from homeassistant.components import persistent_notification
@@ -42,6 +41,7 @@ from .rs485 import (
     fan_speed_command,
     heater_power_command,
     heater_setpoint_command,
+    light_command,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -253,17 +253,21 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
 
         client = self.local_client
         address = self._local_address(root_uuid)
-        if client is None or not client.control_enabled or address is None:
+        if client is None or not client.control_enabled or not client.connected or address is None:
             return None
         is_light = address.kind is Kind.LIGHT and sort == "switchBinary"
         try:
-            command = None if is_light else _local_command(address, sort, value)
+            if is_light:
+                # 켜기 금지 조명이면 여기서 ProtectedDeviceError(ValueError) 가 난다.
+                light_command(address.number, value == "on", client.protected_on)
+                command = None
+            else:
+                command = _local_command(address, sort, value)
+                if command is None:
+                    return None
         except ValueError as err:
-            _LOGGER.info("버스로 보낼 수 없는 값입니다: %s", err)
+            _LOGGER.info("버스로 보낼 수 없는 명령입니다: %s", err)
             return None
-        if not is_light and command is None:
-            return None
-        started = time.monotonic()
 
         def current() -> bool:
             return self._local_sequence.get((root_uuid, sort)) == sequence
@@ -272,7 +276,7 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
             reading = client.reading_since(address, since)
             return reading.values.get(sort) if reading else None
 
-        async def send() -> bool:
+        async def send(since: float) -> bool:
             # 기다리는 사이 다시 불러온 설정에서 이 연결은 멈췄을 수 있다.
             if self.local_client is not client or not client.control_enabled or not current():
                 return False
@@ -281,9 +285,9 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
             try:
                 if is_light:
                     # 조명 프레임은 켜기 금지 목록을 아는 set_light 가 만든다.
-                    applied = await client.set_light(address.number, value == "on", current, started)
+                    applied = await client.set_light(address.number, value == "on", current, since)
                 else:
-                    applied = await client.control(address, *command, current, started)
+                    applied = await client.control(address, *command, current, since)
             except (LocalControlError, ProtectedDeviceError, ValueError) as err:
                 _LOGGER.info("버스로 보내지 못했습니다: %s", err)
                 applied = False

@@ -71,6 +71,7 @@ class SlowBus:
     def __init__(self, applied: bool = True) -> None:
         self.control_enabled = True
         self.connected = True
+        self.protected_on = frozenset()
         self.applied = applied
         self.slot = asyncio.Event()
         self.waiting = asyncio.Event()
@@ -220,7 +221,7 @@ class CloudFirstTest(unittest.IsolatedAsyncioTestCase):
         server = FakeCommax(ignore=5)
         sends = []
 
-        async def bus_send() -> bool:
+        async def bus_send(since: float) -> bool:
             sends.append(True)
             return False
 
@@ -335,8 +336,42 @@ class CloudFirstTest(unittest.IsolatedAsyncioTestCase):
         bus = backup()
         manager.close()
 
-        self.assertFalse(await manager._fall_back(_command("on"), (ROOT, (SUB,)), object(), bus))
+        self.assertFalse(await manager._fall_back(_command("on"), (ROOT, (SUB,)), object(), bus, 0.0))
         bus.send.assert_not_awaited()
+
+    async def test_cloud_only_command_waits_for_a_slow_cloud(self) -> None:
+        # 백업이 없으면 10초 제한도 없다(예전과 같다).
+        server = FakeCommax(ignore=0)
+        server.gate = asyncio.Event()
+        asyncio.get_running_loop().call_later(0.05, server.gate.set)
+
+        with mock.patch.object(auth, "COMMAND_TIMEOUT", 0.01):
+            self.assertTrue(await self._manager(server).send_device_command(_command("on")))
+
+    async def test_bus_backup_judges_from_when_its_own_post_started(self) -> None:
+        # 앞 명령의 응답을 기다리는 사이 받은 버스 값은 이 명령의 "이미 반영됨" 근거가 아니다.
+        server = RejectingCommax()
+        gate = asyncio.Event()
+        original = server.post
+
+        def post(url, json, headers=None):
+            response = original(url, json, headers)
+            if url == COMMAND_URL and len(server.commands) == 1:
+                response._gate = gate
+            return response
+
+        server.post = post
+        manager = self._manager(server)
+        bus = backup()
+        first = asyncio.create_task(manager.send_device_command(_command("on")))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(manager.send_device_command(_command("off"), backup=bus))
+        await asyncio.sleep(0.02)
+        released = asyncio.get_running_loop().time()
+        gate.set()
+        await asyncio.gather(first, second)
+
+        self.assertGreaterEqual(bus.send.await_args.args[0], released)
 
     async def test_fan_mode_has_no_bus_backup(self) -> None:
         entity = fan.CommaxFan.__new__(fan.CommaxFan)
