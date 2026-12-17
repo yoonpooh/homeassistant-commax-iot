@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -19,7 +20,7 @@ from custom_components.commax_iot.config_flow import (
     _build_local_map,
     _suggest_number,
 )
-from custom_components.commax_iot.device import overlay_values
+from custom_components.commax_iot.device import overlay_values, update_subdevice_value
 from custom_components.commax_iot.rs485 import BusAddress, BusReading, Kind
 from custom_components.commax_iot.switch import CommaxSwitch
 from custom_components.commax_iot.climate import CommaxThermostat
@@ -185,7 +186,8 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
 
     def test_bus_value_from_before_a_command_does_not_hide_it(self) -> None:
         # 클라우드가 켰는데 월패드가 아직 다시 조회하지 않았다. 낡은 꺼짐이 켜짐을 가리면 안 된다.
-        devices = {"a": light("a", "전등01", "off")}
+        # 클라우드 사본은 예전 켜짐에 멈춰 있고 실제(버스)는 꺼짐이다.
+        devices = {"a": light("a", "전등01", "on")}
         polled_again = [False]
         client = FakeClient({BusAddress(Kind.LIGHT, 1): "off"})
         client.control_enabled = False
@@ -194,7 +196,9 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(coordinator.get_device_by_uuid("a")["subDevice"][0]["value"], "off")
 
         self.assertIsNone(coordinator.bus_backup("a", "switchBinary", "on"))
-        devices["a"]["subDevice"][0]["value"] = "on"  # 클라우드가 받은 명령을 엔티티가 반영했다
+        # 요청만으로는 버스 값을 가리지 않는다(거절될 수 있다).
+        self.assertEqual(coordinator.get_device_by_uuid("a")["subDevice"][0]["value"], "off")
+        update_subdevice_value(coordinator, "a", "a-sw", "on")  # 클라우드가 받아들였다
         self.assertEqual(coordinator.get_device_by_uuid("a")["subDevice"][0]["value"], "on")
 
         polled_again[0] = True  # 명령 뒤 월패드가 다시 조회했다
@@ -218,12 +222,20 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
                 {"subUuid": "h-air", "sort": "airTemperature", "type": "read", "value": "20"},
             ],
         }
+        # 켜기를 클라우드로 보내는 사이 월패드가 보일러를 다시 조회해 아직 꺼짐을 받았다.
         client = Mock(control_enabled=False)
-        client.fresh_reading = lambda address: BusReading(address, {"thermostatMode": "off", "thermostatSetpoint": "22"})
-        client.reading_since = lambda address, since: None
+        reading = BusReading(BusAddress(Kind.HEATER, 1), {"thermostatMode": "off", "thermostatSetpoint": "22"})
+        polled = [0.0]
+        client.fresh_reading = lambda address: reading
+        client.reading_since = lambda address, since: reading if polled[0] > since else None
         coordinator = make_coordinator({"h": heater}, cloud_ok=True, client=client, local_map={"h": 1})
         coordinator.async_request_refresh = AsyncMock()
-        auth = Mock(send_device_command=AsyncMock(return_value=True))
+
+        async def cloud_accepts(device_data, **kwargs):
+            polled[0] = time.monotonic()
+            return True
+
+        auth = Mock(send_device_command=AsyncMock(side_effect=cloud_accepts))
         entity = CommaxThermostat(coordinator, auth, heater)
         entity.async_write_ha_state = Mock()
 
@@ -232,6 +244,25 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
 
         sent = [call.args[0]["subDevice"][0]["value"] for call in auth.send_device_command.await_args_list]
         self.assertEqual(sent, ["heat", "24"])
+
+    async def test_entities_refresh_when_the_bus_value_shows_again_after_a_command(self) -> None:
+        devices = {"a": light("a", "전등01", "off")}
+        client = FakeClient({BusAddress(Kind.LIGHT, 1): "off"})
+        polled_again = [False]
+        client.reading_since = lambda address, since: polled_again[0] or None
+        coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
+        update_subdevice_value(coordinator, "a", "a-sw", "on")
+        with patch("custom_components.commax_iot.FRESHNESS_CHECK_SECONDS", 0):
+            watcher = asyncio.create_task(coordinator.async_watch_local_freshness())
+            for _ in range(3):
+                await asyncio.sleep(0)
+            before = coordinator.async_update_listeners.call_count
+            polled_again[0] = True  # 명령 뒤 월패드가 다시 조회했는데 값은 그대로 꺼짐이다
+            for _ in range(3):
+                await asyncio.sleep(0)
+            watcher.cancel()
+        self.assertGreater(coordinator.async_update_listeners.call_count, before)
+        self.assertEqual(coordinator.get_device_by_uuid("a")["subDevice"][0]["value"], "off")
 
     async def test_bus_backup_keeps_its_address_when_the_cloud_list_drops_the_device(self) -> None:
         devices = {"a": light("a", "전등01", "on")}

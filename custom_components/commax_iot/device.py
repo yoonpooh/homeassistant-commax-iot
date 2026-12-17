@@ -50,10 +50,20 @@ def get_current_subdevice(coordinator, root_uuid: str, sub_uuid: Optional[str]) 
 
 
 def update_subdevice_value(coordinator, root_uuid: str, sub_uuid: Optional[str], value: str) -> bool:
-    subdevice = get_current_subdevice(coordinator, root_uuid, sub_uuid) if sub_uuid else None
+    """받아들여진 명령 값을 클라우드 사본에 바로 반영한다.
+
+    버스 값을 덮은 사본이 아니라 원본을 고친다. 그리고 이 하위 기기는 지금 뒤에 받은 버스 값만
+    덮게 한다. 그 전 버스 값은 이 명령 전 상태라 새 값을 가린다.
+    """
+    device = (coordinator.data or {}).get(root_uuid)
+    subdevice = next(
+        (sub for sub in (device or {}).get("subDevice", []) if sub_uuid and sub.get("subUuid") == sub_uuid),
+        None,
+    )
     if subdevice is None:
         return False
     subdevice["value"] = value
+    coordinator.mark_commanded(root_uuid, subdevice.get("sort"))
     return True
 
 

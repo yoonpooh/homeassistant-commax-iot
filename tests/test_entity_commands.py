@@ -33,6 +33,7 @@ class EntityCommandTest(unittest.IsolatedAsyncioTestCase):
             get_device_by_uuid=Mock(return_value=device),
             async_request_refresh=AsyncMock(),
             bus_backup=Mock(return_value=None),
+            data={"room-1": device},
             last_update_success=True,
         )
         auth = Mock(send_device_command=AsyncMock(return_value=accepted))

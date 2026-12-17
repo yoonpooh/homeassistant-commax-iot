@@ -181,7 +181,7 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         self.entry: ConfigEntry | None = None
         # (기기, 하위 기기 종류)마다 마지막 명령 번호. 늦게 끝난 이전 명령이 클라우드로 넘어가지 않게 한다.
         self._local_sequence: dict[tuple[str, str], int] = {}
-        # 하위 기기마다 HA 에서 마지막으로 명령을 시작한 시각(time.monotonic)
+        # 하위 기기마다 HA 명령이 마지막으로 받아들여진 시각(time.monotonic)
         self._commanded_at: dict[tuple[str, str], float] = {}
 
     async def _async_update_data(self):
@@ -201,16 +201,25 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         바꿨으면 그 전 버스 값은 낡아서, 덮어쓰면 다음 명령(온도·풍량)을 잘못 건너뛴다.
         """
         device = (self.data or {}).get(root_uuid)
-        reading = self._local_reading(root_uuid) if device else None
+        values = self._bus_values(root_uuid) if device else {}
+        return overlay_values(device, values) if values else device
+
+    def _bus_values(self, root_uuid: str) -> dict[str, str]:
+        """클라우드 값 위에 덮을 버스 값. 명령이 받아들여진 하위 기기는 그 뒤에 받은 값만."""
+        reading = self._local_reading(root_uuid)
         if reading is None:
-            return device
-        values = {
+            return {}
+        return {
             sort: value
             for sort, value in reading.values.items()
             if (root_uuid, sort) not in self._commanded_at
             or self.local_client.reading_since(reading.address, self._commanded_at[(root_uuid, sort)])
         }
-        return overlay_values(device, values) if values else device
+
+    def mark_commanded(self, root_uuid: str, sort: str | None) -> None:
+        """클라우드나 버스가 이 하위 기기 명령을 받아들였다. 그 전 버스 값은 덮지 않는다."""
+        if sort:
+            self._commanded_at[(root_uuid, sort)] = time.monotonic()
 
     def device_available(self, root_uuid: str) -> bool:
         """클라우드 갱신이 성공했거나 버스 값이 신선하면 사용 가능하다."""
@@ -239,16 +248,20 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
             self.async_update_listeners()
 
     async def async_watch_local_freshness(self) -> None:
-        """버스 값이 오래돼 클라우드 값으로 돌아가거나 다시 신선해지면 엔티티를 갱신한다.
+        """엔티티에 보이는 버스 값이 바뀌면 엔티티를 갱신한다.
 
-        값이 같은 채로 신선함만 바뀌면 handle_local_reading 이 불리지 않아서 따로 본다.
+        버스 값이 같은 채로 신선함이 바뀌거나, 명령 뒤 처음으로 버스 값을 다시 덮게 되면
+        handle_local_reading 이 불리지 않아서 따로 본다.
         """
-        fresh: frozenset[str] = frozenset()
+        shown: frozenset = frozenset()
         while True:
             await asyncio.sleep(FRESHNESS_CHECK_SECONDS)
-            now = frozenset(root_uuid for root_uuid in self.local_map if self._local_reading(root_uuid))
-            if now != fresh:
-                fresh = now
+            now = frozenset(
+                (root_uuid, tuple(sorted(self._bus_values(root_uuid).items())))
+                for root_uuid in self.local_map
+            )
+            if now != shown:
+                shown = now
                 self.async_update_listeners()
 
     def bus_backup(self, root_uuid: str, sort: str, value: str) -> BusBackup | None:
@@ -265,7 +278,6 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         for key in [k for k in self._local_sequence if k[0] == root_uuid and turning_off] + [(root_uuid, sort)]:
             self._local_sequence[key] = self._local_sequence.get(key, 0) + 1
         sequence = self._local_sequence[(root_uuid, sort)]
-        self._commanded_at[(root_uuid, sort)] = time.monotonic()
 
         client = self.local_client
         address = self._local_address(root_uuid)
