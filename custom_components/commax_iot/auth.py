@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Dict, List, Optional
+from typing import Awaitable, Callable, Dict, List, Optional
 
 import aiohttp
 
@@ -13,6 +13,7 @@ from .const import (
     AUTH_URL,
     COMMAND_LATE_RETRY_DELAY,
     COMMAND_RETRY_COUNT,
+    COMMAND_TIMEOUT,
     COMMAND_URL,
     COMMAND_VERIFY_DELAY,
     DEFAULT_CLIENT_ID,
@@ -37,6 +38,9 @@ class CommaxApiError(Exception):
 class CommaxAuthenticationError(CommaxApiError):
     """Raised when authentication against the Commax API fails."""
 
+
+# 클라우드가 명령을 처리하지 못했을 때 같은 값을 버스로 보낸다. 반영됐으면 True.
+BusFallback = Callable[[], Awaitable[bool]]
 
 _VALUE_ALIASES = {"1": DEVICE_ON, "true": DEVICE_ON, "0": DEVICE_OFF, "false": DEVICE_OFF}
 
@@ -288,9 +292,16 @@ class CommaxAuthManager:
         return devices
 
     async def send_device_command(
-        self, device_data: Dict, *, extra_light_off_retry: bool = False
+        self,
+        device_data: Dict,
+        *,
+        extra_light_off_retry: bool = False,
+        fallback: Optional[BusFallback] = None,
     ) -> bool:
-        """디바이스 제어 명령을 전송하고, 반영 여부는 백그라운드에서 확인한다."""
+        """디바이스 제어 명령을 클라우드로 보내고, 반영 여부는 백그라운드에서 확인한다.
+
+        fallback 이 있으면 클라우드가 명령을 받지 않거나 반영하지 못했을 때 버스로 보낸다.
+        """
         root = device_data.get("rootUuid")
         subs = device_data.get("subDevice", [])
         key = (root, tuple(sub.get("subUuid") for sub in subs))
@@ -329,13 +340,19 @@ class CommaxAuthManager:
             self._command_lock.release()
             self._replaced_by_bus.discard(token)
 
-        if success and self._latest_command.get(key) is token and not self._closed:
-            task = asyncio.create_task(
-                self._verify_command(device_data, key, token, extra_light_off_retry)
-            )
-            self._verify_tasks[key] = task
-            task.add_done_callback(lambda done: self._forget_verify(key, done))
-        return success
+        if self._latest_command.get(key) is not token or self._closed:
+            return success
+        if not success:
+            if fallback is None:
+                return False
+            _LOGGER.warning("클라우드가 명령을 받지 않아 버스로 보냅니다: %s", device_data.get("nickname"))
+            return await fallback()
+        task = asyncio.create_task(
+            self._verify_command(device_data, key, token, extra_light_off_retry, fallback)
+        )
+        self._verify_tasks[key] = task
+        task.add_done_callback(lambda done: self._forget_verify(key, done))
+        return True
 
     def cancel_pending(self, root_uuid: str, sub_uuid: Optional[str], *, turning_off: bool) -> None:
         """버스로 새 명령을 보내기 전에, 그 명령이 대신하는 클라우드 재전송을 멈춘다.
@@ -362,9 +379,17 @@ class CommaxAuthManager:
             del self._verify_tasks[key]
 
     async def _verify_command(
-        self, device_data: Dict, key: tuple, token: object, extra_light_off_retry: bool
+        self,
+        device_data: Dict,
+        key: tuple,
+        token: object,
+        extra_light_off_retry: bool,
+        fallback: Optional[BusFallback] = None,
     ) -> None:
         """서버가 수락한 명령이 기기에 반영되지 않았으면 다시 보낸다.
+
+        버스 fallback 이 있으면 처음 한 번은 클라우드 대신 버스로 보낸다. 버스도 실패하면
+        클라우드로 다시 보낸다.
 
         shortcut: 확인 전(대기 시간 안)에 벽 스위치로 되돌린 경우와 명령 누락을 구분하지 못해
         다시 보낸다. 기기 이벤트 순서를 알 수 있게 되면 그때 구분한다.
@@ -376,13 +401,20 @@ class CommaxAuthManager:
             await asyncio.sleep(delay)
             try:
                 applied = _command_applied(await self.get_device_list(), device_data)
-            except Exception as err:  # 백그라운드 작업 경계: 확인할 수 없으면 재전송하지 않는다
+            except Exception as err:  # 백그라운드 작업 경계
                 _LOGGER.debug("명령 반영 확인 실패: %s", err)
+                # 확인할 수 없다. 버스가 있으면 같은 값을 한 번 더 보내도 해가 없다.
+                if fallback is not None:
+                    await self._fall_back(device_data, key, token, fallback)
                 return
             if applied:
                 return
             if applied is None:
                 continue
+            if fallback is not None:
+                if await self._fall_back(device_data, key, token, fallback):
+                    return
+                fallback = None
             async with self._command_lock:
                 # 잠금을 기다리는 사이 더 새로운 명령이 들어왔으면 보내지 않는다
                 if self._latest_command.get(key) is not token:
@@ -419,7 +451,29 @@ class CommaxAuthManager:
                 device_data.get("nickname"),
             )
 
+    async def _fall_back(
+        self, device_data: Dict, key: tuple, token: object, fallback: BusFallback
+    ) -> bool:
+        """반영 확인 작업 안에서 버스로 보낸다. 더 새 명령이 왔으면 보내지 않는다."""
+        if self._latest_command.get(key) is not token or self._closed:
+            return True
+        # 버스 명령은 이 기기의 클라우드 재전송을 모두 멈추는데, 그 대상에 이 작업도 들어간다.
+        # 스스로 취소되지 않게 먼저 목록에서 뺀다.
+        if self._verify_tasks.get(key) is asyncio.current_task():
+            del self._verify_tasks[key]
+        _LOGGER.warning("클라우드 명령이 반영되지 않아 버스로 보냅니다: %s", device_data.get("nickname"))
+        return await fallback()
+
     async def _post_command(self, device_data: Dict) -> bool:
+        """디바이스 제어 명령 1회 전송. 응답이 늦으면 실패로 본다."""
+        try:
+            async with asyncio.timeout(COMMAND_TIMEOUT):
+                return await self._post_command_once(device_data)
+        except TimeoutError:
+            _LOGGER.warning("API 명령 응답이 %s초 안에 오지 않았습니다", COMMAND_TIMEOUT)
+            return False
+
+    async def _post_command_once(self, device_data: Dict) -> bool:
         """디바이스 제어 명령 1회 전송"""
         _LOGGER.debug("API 명령 전송 시작 - device: %s", device_data.get('nickname', 'Unknown'))
 

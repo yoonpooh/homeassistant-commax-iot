@@ -236,9 +236,9 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
                 self.async_update_listeners()
 
     async def async_set_local(self, root_uuid: str, sort: str, value: str) -> bool:
-        """맵핑된 기기의 하위 기기 값 하나를 버스로 바꾼다.
+        """맵핑된 기기의 하위 기기 값 하나를 버스로 바꾼다. 클라우드가 처리하지 못한 명령의 백업이다.
 
-        버스로 처리하지 못하면 False 를 돌려 클라우드로 보내게 한다.
+        반영됐거나 같은 기기에 더 새 명령이 와서 이 명령이 필요 없어지면 True.
         """
         # 같은 하위 기기의 앞선 버스 명령이 늦게 실패해 클라우드로 넘어가지 않게 순번을 올린다.
         # 끄기는 그 기기의 모든 하위 기기 명령을 대신한다. 버스 제어가 꺼졌거나 맵핑이 없어

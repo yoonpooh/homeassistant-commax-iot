@@ -364,14 +364,13 @@ class CommaxFan(CoordinatorEntity, FanEntity):
         if self._command_lock is None:
             self._command_lock = asyncio.Lock()
         async with self._command_lock:
-            if await self._send_local(subdevice_payloads):
-                self.async_write_ha_state()
-                return
             for payload in subdevice_payloads:
                 device_data = build_device_command(self._device_data, self._nickname, payload)
 
                 _LOGGER.debug("전송할 환기 명령 데이터: %s", device_data)
-                success = await self._auth_manager.send_device_command(device_data)
+                success = await self._auth_manager.send_device_command(
+                    device_data, fallback=self._bus_fallback(payload)
+                )
 
                 if success:
                     update_subdevice_value(
@@ -386,20 +385,13 @@ class CommaxFan(CoordinatorEntity, FanEntity):
 
         schedule_refresh(self.coordinator)
 
-    async def _send_local(self, subdevice_payloads: list[dict]) -> bool:
-        """전원과 풍량 명령을 버스로 보낸다. 모두 반영되면 True.
-
-        버스로는 모드를 바꿀 수 없어 모드 명령은 건너뛴다. 버스로 켜면 월패드에는 수동으로 표시된다.
-        """
-        payloads = [p for p in subdevice_payloads if p.get("sort") != SUBDEVICE_FAN_MODE]
-        if not payloads:
-            return False
-        for payload in payloads:
-            if not await self.coordinator.async_set_local(
-                self._root_uuid, payload.get("sort"), payload.get("value")
-            ):
-                return False
-        return True
+    def _bus_fallback(self, payload: dict):
+        """클라우드가 처리하지 못한 전원·풍량 명령을 버스로 보내는 함수. 모드는 버스로 못 바꾼다."""
+        if payload.get("sort") == SUBDEVICE_FAN_MODE:
+            return None
+        return lambda: self.coordinator.async_set_local(
+            self._root_uuid, payload.get("sort"), payload.get("value")
+        )
 
     @callback
     def _handle_coordinator_update(self) -> None:
