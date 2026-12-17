@@ -204,6 +204,20 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         polled_again[0] = True  # 명령 뒤 월패드가 다시 조회했다
         self.assertEqual(coordinator.get_device_by_uuid("a")["subDevice"][0]["value"], "off")
 
+    def test_old_value_polled_right_after_an_accepted_command_is_held_back(self) -> None:
+        # 클라우드가 강풍을 받아들였지만 기기는 아직 약풍이다. 곧바로 받은 약풍이 보이면
+        # 엔티티가 사용자의 "약풍으로 되돌리기" 를 이미 약풍이라며 건너뛴다.
+        devices = {"a": light("a", "전등01", "off")}
+        seen = [0.0]
+        client = FakeClient({BusAddress(Kind.LIGHT, 1): "off"})
+        client.reading_since = lambda address, since: seen[0] > since or None
+        coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
+        update_subdevice_value(coordinator, "a", "a-sw", "on")
+        seen[0] = time.monotonic() + 1  # 명령 1초 뒤 월패드가 아직 꺼짐을 보고했다
+        self.assertEqual(coordinator.get_device_by_uuid("a")["subDevice"][0]["value"], "on")
+        seen[0] = time.monotonic() + 16  # 기기가 바뀔 시간이 지나도 꺼짐이면 그게 실제 상태다
+        self.assertEqual(coordinator.get_device_by_uuid("a")["subDevice"][0]["value"], "off")
+
     def test_no_bus_backup_without_a_recent_bus_value(self) -> None:
         devices = {"a": light("a", "전등01", "off")}
         client = Mock(control_enabled=True, connected=True, protected_on=frozenset(), fresh_reading=Mock(return_value=None))

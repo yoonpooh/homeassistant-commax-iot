@@ -14,6 +14,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .auth import BusBackup, CommaxApiError, CommaxAuthManager, _normalize as _normalize_value
 from .const import (
+    COMMAND_SETTLE_SECONDS,
     CONF_LOCAL_CONTROL,
     CONF_LOCAL_HOST,
     CONF_LOCAL_MAP,
@@ -214,11 +215,12 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         values = {}
         for sort, value in reading.values.items():
             commanded = self._commanded_at.get((root_uuid, sort))
-            # 명령 전 버스 값이라도 명령 값과 같으면(버스로 반영을 확인한 값 등) 그대로 쓴다.
+            # 명령 값과 같은 버스 값(버스로 반영을 확인한 값 등)은 언제든 쓴다. 다른 값은 명령 뒤
+            # 기기가 바뀔 시간을 준 다음에 받은 것만 쓴다. 그 전 값은 기기가 아직 안 바뀐 상태일 수 있다.
             if (
                 commanded is None
                 or _normalize_value(value) == _normalize_value(commanded[1])
-                or self.local_client.reading_since(reading.address, commanded[0])
+                or self.local_client.reading_since(reading.address, commanded[0] + COMMAND_SETTLE_SECONDS)
             ):
                 values[sort] = value
         return values
