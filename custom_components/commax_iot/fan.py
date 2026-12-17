@@ -274,10 +274,9 @@ class CommaxFan(CoordinatorEntity, FanEntity):
             target_speed = None
             if percentage is not None:
                 target_speed = self._percentage_to_speed(percentage)
-            if (
-                target_speed
-                and target_speed != self._planned(self._speed_subdevice)
-            ):
+            # 풍량은 지금 값과 같아 보여도 보낸다. 보이는 값은 기기가 아직 바뀌기 전이거나, 백업을
+            # 기다리는 이전 명령이 있을 수 있다. 같은 값을 한 번 더 보내는 건 해가 없고 이전 명령을 무효로 한다.
+            if target_speed:
                 payloads.append(build_set_command(self._speed_subdevice, target_speed))
 
         await self._send_command(payloads)
@@ -314,14 +313,7 @@ class CommaxFan(CoordinatorEntity, FanEntity):
             )
             return
 
-        if target_speed == self._planned(self._speed_subdevice) and self._planned_on():
-            _LOGGER.debug(
-                "이미 동일한 환기 속도(%s)입니다: %s",
-                target_speed,
-                self._nickname,
-            )
-            return
-
+        # 지금 값과 같아 보여도 보낸다 (async_turn_on 참고).
         payloads = []
         if not self._planned_on():
             payloads.append(build_set_command(self._switch_subdevice, DEVICE_ON))

@@ -128,3 +128,13 @@ class EntityCommandTest(unittest.IsolatedAsyncioTestCase):
         entity.coordinator.data["room-1"]["subDevice"][0]["value"] = "off"  # 버스는 아직 꺼짐
         await entity.async_set_temperature(temperature=24)
         self.assert_commands(send, ("thermostatMode", "heat"), ("thermostatSetpoint", "24"))
+
+    async def test_fan_speed_is_sent_even_when_it_looks_the_same(self):
+        # 기다리던 이전 명령(백업 포함)이 있거나 기기가 아직 안 바뀌었을 수 있다. 같아 보여도 보낸다.
+        entity, send = self.make_entity(
+            CommaxFan,
+            subdevice("switchBinary", "on"),
+            subdevice("fanSpeed", "low", subOption=["low", "high"]),
+        )
+        await entity.async_set_percentage(50)
+        self.assert_commands(send, ("fanSpeed", "low"))

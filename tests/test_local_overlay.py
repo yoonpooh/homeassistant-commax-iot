@@ -203,6 +203,16 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         with patch("custom_components.commax_iot.time.monotonic", return_value=time.monotonic() + 16):
             self.assertIsNone(coordinator.recent_command("a", "switchBinary"))
 
+    def test_accepted_command_leaves_the_cloud_copy_of_a_bus_shown_device(self) -> None:
+        # 버스 값이 잠깐 끊기면 클라우드 사본이 보인다. 거기 명령 값이 들어 있으면 없던 변화가 보인다.
+        devices = {"a": light("a", "전등01", "off"), "b": light("b", "전등02", "off")}
+        client = FakeClient({BusAddress(Kind.LIGHT, 1): "off"})
+        coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
+        update_subdevice_value(coordinator, "a", "a-sw", "on")
+        self.assertEqual(devices["a"]["subDevice"][0]["value"], "off")
+        update_subdevice_value(coordinator, "b", "b-sw", "on")  # 버스로 안 보이는 기기는 예전처럼 바로
+        self.assertEqual(devices["b"]["subDevice"][0]["value"], "on")
+
     def test_no_bus_backup_without_a_recent_bus_value(self) -> None:
         devices = {"a": light("a", "전등01", "off")}
         client = Mock(control_enabled=True, connected=True, protected_on=frozenset(), fresh_reading=Mock(return_value=None))
