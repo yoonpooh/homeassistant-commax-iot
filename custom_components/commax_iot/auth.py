@@ -315,6 +315,15 @@ class CommaxAuthManager:
             task.add_done_callback(lambda done: self._forget_verify(key, done))
         return success
 
+    def cancel_pending(self, root_uuid: str) -> None:
+        """이 기기의 클라우드 재전송을 모두 멈춘다. 버스로 새 명령을 보내기 전에 부른다."""
+        for key in self._latest_command:
+            if key[0] == root_uuid:
+                self._latest_command[key] = None
+        for key in list(self._verify_tasks):
+            if key[0] == root_uuid:
+                self._verify_tasks.pop(key).cancel()
+
     def _forget_verify(self, key: tuple, task: asyncio.Task) -> None:
         if self._verify_tasks.get(key) is task:
             del self._verify_tasks[key]

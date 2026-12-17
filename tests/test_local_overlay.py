@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from tests.ha_stubs import install_homeassistant_stubs
 
 install_homeassistant_stubs()
 
-from custom_components.commax_iot import CommaxDataUpdateCoordinator
+from custom_components.commax_iot import CommaxDataUpdateCoordinator, _local_command
+from custom_components.commax_iot.local import LocalAnomalyError
 from custom_components.commax_iot.config_flow import (
     LocalOptionError,
     _build_local_map,
@@ -94,6 +95,32 @@ class OverlayTest(unittest.TestCase):
         coordinator.async_update_listeners.assert_called_once()
 
 
+class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_bus_command_cancels_pending_cloud_retries(self) -> None:
+        devices = {"a": light("a", "전등01", "on")}
+        client = Mock(control_enabled=True)
+        client.set_light = AsyncMock(return_value=True)
+        coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
+        self.assertTrue(await coordinator.async_set_local("a", "switchBinary", "off"))
+        coordinator.auth_manager.cancel_pending.assert_called_once_with("a")
+
+    async def test_anomaly_turns_control_off_in_options(self) -> None:
+        coordinator = make_coordinator({}, cloud_ok=True)
+        coordinator.hass = Mock()
+        coordinator.entry = Mock(options={"local_control": True, "local_host": "h"})
+        with patch("custom_components.commax_iot.persistent_notification") as notification:
+            coordinator.handle_local_anomaly("조명 5번", LocalAnomalyError({"조명 3번": ("on", "off")}))
+        coordinator.hass.config_entries.async_update_entry.assert_called_once_with(
+            coordinator.entry, options={"local_control": False, "local_host": "h"}
+        )
+        notification.async_create.assert_called_once()
+
+    def test_half_degree_setpoint_goes_to_cloud(self) -> None:
+        heater = BusAddress(Kind.HEATER, 1)
+        self.assertIsNone(_local_command(heater, "thermostatSetpoint", "24.5"))
+        self.assertIsNotNone(_local_command(heater, "thermostatSetpoint", "24.0"))
+
+
 class MappingInputTest(unittest.TestCase):
     FIELDS = {
         "거실 천장등 1": ("a", Kind.LIGHT),
@@ -101,10 +128,11 @@ class MappingInputTest(unittest.TestCase):
         "주방 식탁등": ("c", Kind.LIGHT),
     }
 
-    def test_builds_map_and_skips_unmapped(self) -> None:
+    def test_builds_map_and_keeps_unmapped_as_zero(self) -> None:
+        # 연결 안 함을 0으로 남겨야 다음에 기본 이름으로 다시 추정해 켜지 않는다.
         self.assertEqual(
             _build_local_map(self.FIELDS, {"거실 천장등 1": "1", "거실 천장등 2": "2", "주방 식탁등": "0"}),
-            {"a": 1, "b": 2},
+            {"a": 1, "b": 2, "c": 0},
         )
 
     def test_rejects_duplicate_numbers(self) -> None:

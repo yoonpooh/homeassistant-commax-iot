@@ -13,6 +13,7 @@ from typing import Callable, Mapping, Optional
 
 from .rs485 import (
     CONTROLLED_SORTS,
+    LIGHT_COMMAND,
     READABLE_KINDS,
     RESPONSE_BIT,
     BusAddress,
@@ -20,6 +21,7 @@ from .rs485 import (
     BusReading,
     FrameSplitter,
     Kind,
+    ProtectedDeviceError,
     light_command,
 )
 
@@ -95,7 +97,7 @@ async def _close(writer) -> None:
     writer.close()
     try:
         await writer.wait_closed()
-    except (OSError, asyncio.CancelledError):
+    except OSError:
         pass
 
 
@@ -160,6 +162,8 @@ class LocalBusClient:
         self.send_delay = SEND_DELAY
         self._writer = None
         self._outbox: Optional[tuple[bytes, asyncio.Future]] = None
+        # 빈 칸 조회 뒤 보내기로 예약한 전송. 그사이 다른 프레임이 오면 취소한다.
+        self._send_handle: Optional[asyncio.TimerHandle] = None
         self._control_lock = asyncio.Lock()
         self._watch_task: Optional[asyncio.Task] = None
         # 명령을 돌려준 뒤에 찾은 오동작을 알린다. (명령한 기기 이름, 오류)
@@ -181,6 +185,8 @@ class LocalBusClient:
                 _LOGGER.warning("RS485 브리지 %s:%s 연결 실패: %s", self.host, self.port, err)
             else:
                 self.connected = True
+                self.splitter.reset()
+                self.monitor.reset_sequence()
                 _LOGGER.info("RS485 브리지 %s:%s 연결됨", self.host, self.port)
                 self._writer = writer
                 try:
@@ -191,6 +197,7 @@ class LocalBusClient:
                 finally:
                     self.connected = False
                     self._writer = None
+                    self._cancel_scheduled_send()
                     await _close(writer)
             await asyncio.sleep(delay)
             delay = min(delay * 2, RECONNECT_MAX)
@@ -206,13 +213,17 @@ class LocalBusClient:
 
     def _handle_frame(self, frame: bytes) -> None:
         now = self.last_frame_at = time.monotonic()
+        # 빈 칸 조회 뒤 보낼 때까지 아무 프레임도 오지 않아야 한다. 오면 그 칸은 더 이상 비지 않았다.
+        self._cancel_scheduled_send()
         reading = self.monitor.handle(frame, now)
         if (
             self._outbox is not None
             and not frame[0] & RESPONSE_BIT
             and frame[:3] in self.monitor.send_slots()
         ):
-            asyncio.get_running_loop().call_later(self.send_delay, self._flush_outbox)
+            self._send_handle = asyncio.get_running_loop().call_later(
+                self.send_delay, self._flush_outbox
+            )
         if reading is None:
             return
         if reading.address in self._known:
@@ -221,14 +232,26 @@ class LocalBusClient:
         if self._on_reading is not None:
             self._on_reading(reading)
 
+    def _cancel_scheduled_send(self) -> None:
+        if self._send_handle is not None:
+            self._send_handle.cancel()
+            self._send_handle = None
+
     def _flush_outbox(self) -> None:
+        """버스에 쓰는 유일한 곳. 보내기 직전에 제어 허용과 켜기 금지를 다시 본다."""
+        self._send_handle = None
         if self._outbox is None or self._writer is None:
             return
         frame, sent = self._outbox
+        if sent.done() or not self.control_enabled or self._is_protected(frame):
+            self._outbox = None
+            return
         self._outbox = None
         self._writer.write(frame)
-        if not sent.done():
-            sent.set_result(None)
+        sent.set_result(time.monotonic())
+
+    def _is_protected(self, frame: bytes) -> bool:
+        return frame[0] == LIGHT_COMMAND and frame[2] != 0 and frame[1] in self.protected_on
 
     def light_states(self) -> dict[int, str]:
         """신선한 조명 상태 {번호: on|off}."""
@@ -267,24 +290,30 @@ class LocalBusClient:
         그래서 결과를 돌려준 뒤에도 모든 기기가 한 번씩 다시 조회될 때까지 뒤에서
         지켜보고, 그동안 다음 명령은 기다린다. 이때 찾은 오동작은 `on_anomaly` 로 알린다.
         """
+        if self._is_protected(frame):
+            raise ProtectedDeviceError(f"{address_label(address)}은 켜기 금지 목록에 있습니다")
         if not self.control_enabled or self._writer is None:
             raise LocalControlError("로컬 제어가 꺼져 있거나 브리지에 연결되지 않았습니다")
         label = address_label(address)
         await self._control_lock.acquire()
         watching = False
         try:
+            # 앞 명령의 감시가 오동작을 찾아 제어를 껐을 수 있다.
+            if not self.control_enabled or self._writer is None:
+                raise LocalControlError("로컬 제어가 꺼져 있거나 브리지에 연결되지 않았습니다")
             before = self.control_states()
             if address not in before:
                 raise LocalControlError(f"{label}의 최근 상태를 버스에서 받지 못했습니다")
             if self._matches(address, target):
                 return True
-            first_sent_at = None
+            last_sent_at = None
             try:
                 for attempt in range(MAX_SENDS):
-                    if not await self._send(frame):
+                    sent_at = await self._send(frame)
+                    if sent_at is None:
                         raise LocalControlError("명령을 보낼 빈 칸을 찾지 못했습니다")
-                    first_sent_at = first_sent_at or time.monotonic()
-                    applied = await self._wait_for(address, target)
+                    last_sent_at = sent_at
+                    applied = await self._wait_for(address, target, sent_at)
                     self._check_others(before, address)
                     if applied:
                         _LOGGER.info("버스로 %s %s (전송 %d회)", label, dict(target), attempt + 1)
@@ -295,9 +324,11 @@ class LocalBusClient:
                 return False
             finally:
                 self._outbox = None
-                if first_sent_at is not None and self.control_enabled:
+                self._cancel_scheduled_send()
+                if last_sent_at is not None and self.control_enabled:
+                    # 감시는 마지막 전송 뒤 모든 기기가 다시 조회될 때까지다.
                     self._watch_task = asyncio.create_task(
-                        self._watch_after(before, address, first_sent_at)
+                        self._watch_after(before, address, last_sent_at)
                     )
                     watching = True
         finally:
@@ -322,23 +353,26 @@ class LocalBusClient:
         finally:
             self._control_lock.release()
 
-    async def _send(self, frame: bytes) -> bool:
+    async def _send(self, frame: bytes) -> Optional[float]:
+        """다음 빈 칸에 보낸다. 보낸 시각, 못 보냈으면 None."""
         sent = asyncio.get_running_loop().create_future()
         self._outbox = (frame, sent)
         try:
-            await asyncio.wait_for(sent, SEND_TIMEOUT)
+            return await asyncio.wait_for(sent, SEND_TIMEOUT)
         except asyncio.TimeoutError:
-            return False
-        return True
+            return None
+        finally:
+            self._outbox = None
 
     def _matches(self, address: BusAddress, target: Mapping[str, str]) -> bool:
         reading = self.monitor.readings.get(address)
         return reading is not None and all(reading.values.get(k) == v for k, v in target.items())
 
-    async def _wait_for(self, address: BusAddress, target: Mapping[str, str]) -> bool:
+    async def _wait_for(self, address: BusAddress, target: Mapping[str, str], sent_at: float) -> bool:
+        """보낸 뒤에 기기가 답한 값(제어 응답이나 정기 조회 응답)이 target 과 같으면 True."""
         deadline = time.monotonic() + CONFIRM_SECONDS
         while time.monotonic() < deadline:
-            if self._matches(address, target):
+            if self.monitor.seen_at.get(address, 0) > sent_at and self._matches(address, target):
                 return True
             await asyncio.sleep(0.05)
         return False

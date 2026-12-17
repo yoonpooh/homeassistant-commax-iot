@@ -144,6 +144,10 @@ class FrameSplitter:
         self.frames = 0
         self.dropped_bytes = 0
 
+    def reset(self) -> None:
+        """연결이 끊겼다. 남은 조각을 다음 연결의 바이트와 잇지 않는다."""
+        self._buffer.clear()
+
     def feed(self, data: bytes) -> Iterator[bytes]:
         self._buffer.extend(data)
         while True:
@@ -234,8 +238,9 @@ class BusMonitor:
     readings: dict[BusAddress, BusReading] = field(default_factory=dict)
     # 기기 응답을 마지막으로 받은 시각. 값이 그대로여도 갱신한다.
     seen_at: dict[BusAddress, float] = field(default_factory=dict)
-    # 조회 칸 -> 바로 다음 조회 칸
-    successors: dict[bytes, bytes] = field(default_factory=dict)
+    # 조회 칸 -> 바로 다음에 온 적이 있는 조회 칸들. 프레임이 빠지거나 다시 연결하면
+    # 틀린 짝이 섞일 수 있어서, 하나라도 응답하는 칸이면 보내지 않는 쪽으로 쓴다.
+    successors: dict[bytes, set[bytes]] = field(default_factory=dict)
     _pending: dict[int, bytes] = field(default_factory=dict)
     _last_slot: Optional[bytes] = None
 
@@ -254,9 +259,14 @@ class BusMonitor:
         self._pending[command] = slot
         if command not in UNSCHEDULED_COMMANDS:
             if self._last_slot is not None:
-                self.successors[self._last_slot] = slot
+                self.successors.setdefault(self._last_slot, set()).add(slot)
             self._last_slot = slot
         return None
+
+    def reset_sequence(self) -> None:
+        """연결이 끊겼다. 끊기기 전 조회와 다음 연결의 조회를 짝짓지 않는다."""
+        self._pending.clear()
+        self._last_slot = None
 
     def _update(self, frame: bytes, now: float) -> Optional[BusReading]:
         parser = RESPONSE_PARSERS.get(frame[0])
@@ -303,5 +313,7 @@ class BusMonitor:
         return {
             slot
             for slot in self.slots
-            if self._is_silent(slot) and self._is_silent(self.successors.get(slot))
+            if self._is_silent(slot)
+            and self.successors.get(slot)
+            and all(self._is_silent(after) for after in self.successors[slot])
         }

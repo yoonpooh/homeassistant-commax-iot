@@ -1,4 +1,5 @@
 """Commax IoT 통합 구성요소"""
+import asyncio
 import logging
 from datetime import timedelta
 
@@ -44,6 +45,9 @@ from .rs485 import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# 버스 값의 신선함이 바뀌었는지 보는 간격
+FRESHNESS_CHECK_SECONDS = 5
+
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """통합 구성요소 설정"""
@@ -78,8 +82,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         auth_manager,
         update_interval=_get_update_interval(entry),
     )
+    coordinator.entry = entry
     coordinator.local_map = {
-        root_uuid: int(number) for root_uuid, number in entry.options.get(CONF_LOCAL_MAP, {}).items()
+        root_uuid: int(number)
+        for root_uuid, number in entry.options.get(CONF_LOCAL_MAP, {}).items()
+        if int(number)
     }
     coordinator.local_client = _start_local_client(hass, entry, coordinator)
 
@@ -125,6 +132,9 @@ def _start_local_client(
     client.on_anomaly = coordinator.handle_local_anomaly
     client.protected_on = frozenset(int(n) for n in entry.options.get(CONF_LOCAL_PROTECTED_ON, []))
     entry.async_create_background_task(hass, client.run(), f"{DOMAIN}_local_bus")
+    entry.async_create_background_task(
+        hass, coordinator.async_watch_local_freshness(), f"{DOMAIN}_local_freshness"
+    )
     return client
 
 
@@ -155,6 +165,7 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         self.auth_manager = auth_manager
         self.local_client: LocalBusClient | None = None
         self.local_map: dict[str, int] = {}
+        self.entry: ConfigEntry | None = None
 
     async def _async_update_data(self):
         """데이터 업데이트"""
@@ -198,6 +209,19 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         if any(self._local_address(root_uuid) == reading.address for root_uuid in self.local_map):
             self.async_update_listeners()
 
+    async def async_watch_local_freshness(self) -> None:
+        """버스 값이 오래돼 클라우드 값으로 돌아가거나 다시 신선해지면 엔티티를 갱신한다.
+
+        값이 같은 채로 신선함만 바뀌면 handle_local_reading 이 불리지 않아서 따로 본다.
+        """
+        fresh: frozenset[str] = frozenset()
+        while True:
+            await asyncio.sleep(FRESHNESS_CHECK_SECONDS)
+            now = frozenset(root_uuid for root_uuid in self.local_map if self._local_reading(root_uuid))
+            if now != fresh:
+                fresh = now
+                self.async_update_listeners()
+
     async def async_set_local(self, root_uuid: str, sort: str, value: str) -> bool:
         """맵핑된 기기의 하위 기기 값 하나를 버스로 바꾼다.
 
@@ -207,6 +231,8 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         address = self._local_address(root_uuid)
         if client is None or not client.control_enabled or address is None:
             return False
+        # 이 기기에 남은 클라우드 재전송이 버스로 보낸 새 명령을 되돌리지 않게 한다.
+        self.auth_manager.cancel_pending(root_uuid)
         try:
             if address.kind is Kind.LIGHT and sort == "switchBinary":
                 # 조명 프레임은 켜기 금지 목록을 아는 set_light 가 만든다.
@@ -227,7 +253,14 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
 
     @callback
     def handle_local_anomaly(self, label: str, err: LocalAnomalyError) -> None:
-        """버스 명령 중 다른 기기가 바뀌었다. 로컬 제어는 이미 꺼졌고 사용자에게 알린다."""
+        """버스 명령 중 다른 기기가 바뀌었다. 로컬 제어는 이미 꺼졌다.
+
+        옵션에도 꺼짐을 저장해서 재시작해도 사용자가 다시 켜기 전에는 켜지지 않게 하고, 알린다.
+        """
+        if self.entry is not None and self.entry.options.get(CONF_LOCAL_CONTROL):
+            self.hass.config_entries.async_update_entry(
+                self.entry, options={**self.entry.options, CONF_LOCAL_CONTROL: False}
+            )
         changed = ", ".join(f"{name} {old}→{new}" for name, (old, new) in sorted(err.changed.items()))
         persistent_notification.async_create(
             self.hass,
@@ -245,7 +278,10 @@ def _local_command(address: BusAddress, sort: str, value: str) -> tuple[bytes, d
     if address.kind is Kind.HEATER and sort == "thermostatMode" and value in ("heat", "off"):
         return heater_power_command(number, value == "heat"), {sort: value}
     if address.kind is Kind.HEATER and sort == "thermostatSetpoint":
-        celsius = round(float(value))
+        # 버스는 1도 단위다. 24.5도 같은 값은 클라우드로 보낸다.
+        if not float(value).is_integer():
+            return None
+        celsius = int(float(value))
         return heater_setpoint_command(number, celsius), {sort: str(celsius)}
     if address.kind is Kind.FAN and sort == "switchBinary" and value in ("on", "off"):
         return fan_power_command(number, value == "on"), {sort: value}

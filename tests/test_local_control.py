@@ -47,6 +47,15 @@ class SendSlotTest(unittest.TestCase):
         ]
         self.assertEqual(slots, sorted(expected))
 
+    def test_glitched_sequence_does_not_open_a_device_neighbour(self) -> None:
+        # 30 0F 다음은 가스 10 01(응답함)이다. 연결이 끊겨 30 0F 뒤에 30 09 가 붙어도 보낼 칸이 되면 안 된다.
+        monitor = BusMonitor()
+        for item in FrameSplitter().feed(CAPTURE):
+            monitor.handle(item)
+        monitor.handle(frame(0x30, 0x0F))
+        monitor.handle(frame(0x30, 0x09))
+        self.assertNotIn(bytes.fromhex("300f00"), monitor.send_slots())
+
     def test_light_command_frames(self) -> None:
         self.assertEqual(light_command(7, False, frozenset()), bytes.fromhex("3107000000000038"))
         self.assertEqual(light_command(5, True, frozenset({6, 8})), bytes.fromhex("3105010000000037"))
@@ -54,6 +63,41 @@ class SendSlotTest(unittest.TestCase):
             light_command(6, True, frozenset({6, 8}))
         # 끄기는 막지 않는다.
         self.assertEqual(light_command(6, False, frozenset({6, 8}))[2], 0)
+
+
+class ScheduledSendTest(unittest.IsolatedAsyncioTestCase):
+    async def test_frame_during_delay_cancels_the_send(self) -> None:
+        client = LocalBusClient("127.0.0.1", 0)
+        client.control_enabled = True
+        client.send_delay = 0.01
+        for item in FrameSplitter().feed(CAPTURE):
+            client.monitor.handle(item)
+        writes = []
+        client._writer = type("W", (), {"write": lambda self, data: writes.append(data)})()
+        sent = asyncio.get_running_loop().create_future()
+        client._outbox = (light_command(5, True, frozenset()), sent)
+        client._handle_frame(frame(0x30, 0x09))  # 빈 칸 조회
+        client._handle_frame(frame(0xB0, 0, 0x09))  # 그 칸에 뭔가 답했다
+        await asyncio.sleep(0.05)
+        self.assertEqual(writes, [])
+        client._handle_frame(frame(0x30, 0x0A))
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(writes), 1)
+
+    async def test_cancelled_command_is_not_sent(self) -> None:
+        client = LocalBusClient("127.0.0.1", 0)
+        client.control_enabled = True
+        client.send_delay = 0.01
+        for item in FrameSplitter().feed(CAPTURE):
+            client.monitor.handle(item)
+        writes = []
+        client._writer = type("W", (), {"write": lambda self, data: writes.append(data)})()
+        sent = asyncio.get_running_loop().create_future()
+        client._outbox = (light_command(5, True, frozenset()), sent)
+        client._handle_frame(frame(0x30, 0x09))
+        sent.cancel()
+        await asyncio.sleep(0.05)
+        self.assertEqual(writes, [])
 
 
 class FakeBus:
@@ -202,6 +246,24 @@ class LocalControlTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(LocalControlError):
                 await client.set_light(4, True)
             self.assertEqual(len(bus.commands), 1)
+
+    async def test_queued_command_is_dropped_after_anomaly(self) -> None:
+        # 5번 명령의 감시 중에 4번 명령이 줄 서 있다. 감시가 오동작을 찾으면 4번은 나가면 안 된다.
+        async with FakeBus({**ALL_OFF, 3: 1}, side_effect={3: 0}) as bus:
+            client = await self.start(bus)
+            self.assertTrue(await client.set_light(5, True))
+            with self.assertRaises(LocalControlError):
+                await client.set_light(4, True)
+            self.assertEqual([item[1] for item, _ in bus.commands], [5])
+
+    async def test_control_refuses_protected_light_frame(self) -> None:
+        async with FakeBus(ALL_OFF) as bus:
+            client = await self.start(bus)
+            with self.assertRaises(ProtectedDeviceError):
+                await client.control(
+                    BusAddress(Kind.LIGHT, 6), light_command(6, True, frozenset()), {"switchBinary": "on"}
+                )
+            self.assertEqual(bus.commands, [])
 
     async def test_next_command_waits_for_the_watch(self) -> None:
         async with FakeBus(ALL_OFF) as bus:

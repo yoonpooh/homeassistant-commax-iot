@@ -233,12 +233,13 @@ def _build_local_map(fields: dict, user_input: dict) -> dict:
     used: dict[tuple, str] = {}
     for key, (root_uuid, kind) in fields.items():
         number = int(user_input.get(key, NOT_MAPPED))
+        # 연결 안 함도 0으로 저장한다. 그래야 다음에 기본 이름으로 다시 추정하지 않는다.
+        local_map[root_uuid] = number
         if not number:
             continue
         if (kind, number) in used:
             raise LocalOptionError("local_duplicate_number")
         used[(kind, number)] = root_uuid
-        local_map[root_uuid] = number
     return local_map
 
 
@@ -350,7 +351,11 @@ class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
         errors = {}
         current_map = self.config_entry.options.get(CONF_LOCAL_MAP, {})
         defaults = {
-            key: str(current_map.get(root_uuid) or _suggest_number(coordinator.data[root_uuid]) or 0)
+            key: str(
+                current_map[root_uuid]
+                if root_uuid in current_map
+                else _suggest_number(coordinator.data[root_uuid]) or 0
+            )
             for key, (root_uuid, _) in fields.items()
         }
         if user_input is not None:
