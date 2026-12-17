@@ -236,72 +236,69 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
                 fresh = now
                 self.async_update_listeners()
 
-    def bus_backup(self, root_uuid: str, sort: str, value: str) -> BusBackup:
+    def bus_backup(self, root_uuid: str, sort: str, value: str) -> BusBackup | None:
         """명령 하나를 시작한다. 클라우드가 처리하지 못하면 쓸 버스 백업을 돌려준다.
 
         같은 기기의 이전 명령이 아직 버스로 갈 차례를 기다리고 있으면, 이 명령이 그 명령을
         낡게 만든다. 끄기는 그 기기의 모든 하위 기기 명령을 낡게 만든다.
+
+        버스로 보낼 수 없으면(연결·제어·맵핑이 없거나 버스로 못 보내는 값) None. 그러면 클라우드
+        경로만 예전처럼 동작한다. 주소와 프레임은 지금 정해 둔다. 확인하는 사이 기기가 클라우드
+        목록에서 빠져도 버스로는 보낼 수 있어야 해서다.
         """
         turning_off = value == "off"
         for key in [k for k in self._local_sequence if k[0] == root_uuid and turning_off] + [(root_uuid, sort)]:
             self._local_sequence[key] = self._local_sequence.get(key, 0) + 1
         sequence = self._local_sequence[(root_uuid, sort)]
+
+        client = self.local_client
+        address = self._local_address(root_uuid)
+        if client is None or not client.control_enabled or address is None:
+            return None
+        is_light = address.kind is Kind.LIGHT and sort == "switchBinary"
+        try:
+            command = None if is_light else _local_command(address, sort, value)
+        except ValueError as err:
+            _LOGGER.info("버스로 보낼 수 없는 값입니다: %s", err)
+            return None
+        if not is_light and command is None:
+            return None
         started = time.monotonic()
 
         def current() -> bool:
             return self._local_sequence.get((root_uuid, sort)) == sequence
 
         def read(since: float) -> str | None:
-            address = self._local_address(root_uuid)
-            client = self.local_client
-            reading = client.reading_since(address, since) if client and address else None
+            reading = client.reading_since(address, since)
             return reading.values.get(sort) if reading else None
 
-        return BusBackup(
-            send=lambda: self._async_send_on_bus(root_uuid, sort, value, current, started),
-            read=read,
-        )
+        async def send() -> bool:
+            # 기다리는 사이 다시 불러온 설정에서 이 연결은 멈췄을 수 있다.
+            if self.local_client is not client or not client.control_enabled or not current():
+                return False
+            if not client.connected:
+                return False
+            try:
+                if is_light:
+                    # 조명 프레임은 켜기 금지 목록을 아는 set_light 가 만든다.
+                    applied = await client.set_light(address.number, value == "on", current, started)
+                else:
+                    applied = await client.control(address, *command, current, started)
+            except (LocalControlError, ProtectedDeviceError, ValueError) as err:
+                _LOGGER.info("버스로 보내지 못했습니다: %s", err)
+                applied = False
+            except LocalAnomalyError as err:
+                self.handle_local_anomaly(address_label(address), err)
+                applied = False
+            if not current():
+                # 더 새 명령이 대신한다. 반영 안 됨으로 끝내 HA 표시를 덮어쓰지 않는다.
+                _LOGGER.info("같은 기기에 새 명령이 와서 이전 명령은 더 보내지 않습니다")
+                return False
+            if applied:
+                self.async_update_listeners()
+            return applied
 
-    async def _async_send_on_bus(
-        self, root_uuid: str, sort: str, value: str, current, started: float
-    ) -> bool:
-        """맵핑된 기기의 하위 기기 값 하나를 버스로 바꾼다. 반영되면 True.
-
-        기다리는 사이 같은 기기에 더 새 명령이 오면 False. 그 명령이 대신하므로 더 할 일은 없다.
-        started 뒤에 받은 버스 값만 "이미 반영됨" 으로 본다.
-        """
-        client = self.local_client
-        address = self._local_address(root_uuid)
-        if client is None or not client.control_enabled or address is None or not current():
-            return False
-
-        is_light = address.kind is Kind.LIGHT and sort == "switchBinary"
-        try:
-            command = None if is_light else _local_command(address, sort, value)
-        except ValueError as err:
-            _LOGGER.info("버스로 보낼 수 없는 값입니다: %s", err)
-            return False
-        if (not is_light and command is None) or not client.connected:
-            return False
-
-        try:
-            if is_light:
-                # 조명 프레임은 켜기 금지 목록을 아는 set_light 가 만든다.
-                applied = await client.set_light(address.number, value == "on", current, started)
-            else:
-                applied = await client.control(address, *command, current, started)
-        except (LocalControlError, ProtectedDeviceError, ValueError) as err:
-            _LOGGER.info("버스로 보내지 못했습니다: %s", err)
-            applied = False
-        except LocalAnomalyError as err:
-            self.handle_local_anomaly(address_label(address), err)
-            applied = False
-        if not current():
-            _LOGGER.info("같은 기기에 새 명령이 와서 이전 명령은 더 보내지 않습니다")
-            return False
-        if applied:
-            self.async_update_listeners()
-        return applied
+        return BusBackup(send=send, read=read)
 
     @callback
     def handle_local_anomaly(self, label: str, err: LocalAnomalyError) -> None:

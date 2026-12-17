@@ -443,16 +443,25 @@ class CommaxAuthManager:
             return applied
         try:
             cloud = _command_applied(await self.get_device_list(), device_data)
-        finally:
-            # 목록을 기다리는 사이 버스 값이 들어왔으면 그것이 실제 상태다.
-            bus = bus_applied()
+        except Exception:
+            # 목록을 못 읽었어도 그사이 버스 값이 들어왔으면 그것이 실제 상태다.
+            if (applied := bus_applied()) is None:
+                raise
+            return applied
+        # 목록을 기다리는 사이 버스 값이 들어왔으면 그것이 실제 상태다.
+        bus = bus_applied()
         return cloud if bus is None else bus
 
     async def _fall_back(
         self, device_data: Dict, key: tuple, token: object, backup: BusBackup
     ) -> bool:
-        """버스로 보낸다. 더 새 명령이 왔거나 닫혔으면 보내지 않는다."""
-        if self._latest_command.get(key) is not token or self._closed:
+        """버스로 보낸다. 반영되면 True.
+
+        더 새 명령이 왔으면 보내지 않고 True(더 할 일이 없다). 닫혔으면 보내지 않고 False.
+        """
+        if self._closed:
+            return False
+        if self._latest_command.get(key) is not token:
             return True
         _LOGGER.warning("클라우드가 명령을 처리하지 못해 버스로 보냅니다: %s", device_data.get("nickname"))
         return await backup.send()

@@ -292,6 +292,52 @@ class CloudFirstTest(unittest.IsolatedAsyncioTestCase):
 
         bus.send.assert_awaited_once()
 
+    async def test_cloud_only_light_keeps_the_old_resends(self) -> None:
+        # 버스 제어가 꺼져 있으면 예전처럼: 목록에서 빠진 확인은 넘기고, 반영 안 되면 재전송한다.
+        server = FakeCommax(ignore=5, values={SUB: "on"})
+        lookups = []
+        original = server.get
+
+        def get(url, headers=None):
+            lookups.append(url)
+            server.listed = len(lookups) > 1
+            return original(url, headers)
+
+        server.get = get
+        bus = SlowBus()
+        bus.control_enabled = False
+        entity, _ = self._wired(server, bus)
+
+        await entity.async_turn_off()
+        await _settle()
+
+        self.assertEqual(server.commands, ["off", "off", "off"])
+
+    async def test_bus_value_counts_when_the_cloud_list_fails(self) -> None:
+        # 확인할 때마다 처음 읽을 때는 버스 값이 없고, 목록 요청이 실패하는 사이 켜짐이 들어온다.
+        server = UnreadableCommax(ignore=0)
+        reads = []
+
+        def read(since):
+            reads.append(since)
+            return "on" if len(reads) % 2 == 0 else None
+
+        bus = BusBackup(send=mock.AsyncMock(return_value=False), read=read)
+
+        await self._manager(server).send_device_command(_command("off"), backup=bus)
+        await _settle()
+
+        bus.send.assert_awaited_once()
+        self.assertEqual(server.commands, ["off", "off", "off"])
+
+    async def test_closed_manager_does_not_fall_back(self) -> None:
+        manager = self._manager(RejectingCommax())
+        bus = backup()
+        manager.close()
+
+        self.assertFalse(await manager._fall_back(_command("on"), (ROOT, (SUB,)), object(), bus))
+        bus.send.assert_not_awaited()
+
     async def test_fan_mode_has_no_bus_backup(self) -> None:
         entity = fan.CommaxFan.__new__(fan.CommaxFan)
         entity.coordinator = mock.Mock()
