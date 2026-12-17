@@ -97,7 +97,7 @@ class ScheduledSendTest(unittest.IsolatedAsyncioTestCase):
         writes = []
         client._writer = type("W", (), {"write": lambda self, data: writes.append(data)})()
         sent = asyncio.get_running_loop().create_future()
-        client._outbox = (light_command(5, True, frozenset()), sent)
+        client._outbox = (light_command(5, True, frozenset()), sent, None)
         client._handle_frame(frame(0x30, 0x09))  # 빈 칸 조회
         client._handle_frame(frame(0xB0, 0, 0x09))  # 그 칸에 뭔가 답했다
         await asyncio.sleep(0.05)
@@ -114,7 +114,7 @@ class ScheduledSendTest(unittest.IsolatedAsyncioTestCase):
             client.monitor.handle(item)
         writes = []
         client._writer = type("W", (), {"write": lambda self, data: writes.append(data)})()
-        client._outbox = (light_command(5, True, frozenset()), asyncio.get_running_loop().create_future())
+        client._outbox = (light_command(5, True, frozenset()), asyncio.get_running_loop().create_future(), None)
         reader = asyncio.StreamReader()
         listening = asyncio.create_task(client._listen(reader))
         reader.feed_data(frame(0x30, 0x09))
@@ -134,7 +134,7 @@ class ScheduledSendTest(unittest.IsolatedAsyncioTestCase):
         writes = []
         client._writer = type("W", (), {"write": lambda self, data: writes.append(data)})()
         sent = asyncio.get_running_loop().create_future()
-        client._outbox = (light_command(5, True, frozenset()), sent)
+        client._outbox = (light_command(5, True, frozenset()), sent, None)
         client._handle_frame(frame(0x30, 0x09))
         sent.cancel()
         await asyncio.sleep(0.05)
@@ -336,6 +336,22 @@ class LocalControlTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await client.set_light(5, True, lambda: False))
             await asyncio.sleep(0.1)
             self.assertEqual(bus.commands, [])
+
+    async def test_command_superseded_while_waiting_for_a_slot_is_not_written(self) -> None:
+        client = LocalBusClient("127.0.0.1", 0)
+        client.control_enabled = True
+        client.send_delay = 0.01
+        for item in FrameSplitter().feed(CAPTURE):
+            client.monitor.handle(item)
+        writes = []
+        client._writer = type("W", (), {"write": lambda self, data: writes.append(data)})()
+        current = [True]
+        sending = asyncio.create_task(client._send(light_command(5, True, frozenset()), lambda: current[0]))
+        await asyncio.sleep(0)
+        current[0] = False  # 빈 칸을 기다리는 사이 새 명령이 왔다
+        client._handle_frame(frame(0x30, 0x09))
+        self.assertIsNone(await sending)
+        self.assertEqual(writes, [])
 
     async def test_disabled_control_writes_nothing(self) -> None:
         async with FakeBus(ALL_OFF) as bus:

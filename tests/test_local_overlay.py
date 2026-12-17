@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -11,7 +12,7 @@ install_homeassistant_stubs()
 
 from custom_components.commax_iot import CommaxDataUpdateCoordinator, _local_command
 from custom_components.commax_iot import _async_update_listener
-from custom_components.commax_iot.auth import _REPLACED_BY_BUS, CommaxAuthManager
+from custom_components.commax_iot.auth import CommaxAuthManager
 from custom_components.commax_iot.config_flow import CommaxIoTOptionsFlow
 from custom_components.commax_iot.local import LocalAnomalyError
 from custom_components.commax_iot.config_flow import (
@@ -168,13 +169,43 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
     def test_cancel_pending_only_replaces_the_same_subdevice(self) -> None:
         manager = CommaxAuthManager.__new__(CommaxAuthManager)
         mode, setpoint = ("h", ("h-mode",)), ("h", ("h-set",))
-        manager._latest_command = {mode: object(), setpoint: object()}
+        mode_token, setpoint_token = object(), object()
+        manager._latest_command = {mode: mode_token, setpoint: setpoint_token}
         manager._verify_tasks = {}
+        manager._replaced_by_bus = set()
         manager.cancel_pending("h", "h-set", turning_off=False)
-        self.assertIsNotNone(manager._latest_command[mode])
-        self.assertIs(manager._latest_command[setpoint], _REPLACED_BY_BUS)
+        self.assertIs(manager._latest_command[mode], mode_token)
+        self.assertEqual(manager._replaced_by_bus, {setpoint_token})
         manager.cancel_pending("h", "h-set", turning_off=True)
-        self.assertIs(manager._latest_command[mode], _REPLACED_BY_BUS)
+        self.assertEqual(manager._replaced_by_bus, {setpoint_token, mode_token})
+
+    async def test_cloud_request_replaced_by_bus_stays_dropped(self) -> None:
+        # 23.5도 클라우드 요청이 잠금을 기다리는 사이 버스로 24도를 보냈고, 이어서 클라우드 끄기가 왔다.
+        # 끄기가 표시를 덮어써도 23.5도는 나가면 안 된다.
+        manager = CommaxAuthManager.__new__(CommaxAuthManager)
+        manager._latest_command, manager._verify_tasks, manager._replaced_by_bus = {}, {}, set()
+        manager._command_lock = asyncio.Lock()
+        manager._closed = False
+        posted = []
+
+        async def post(data):
+            posted.append(data["subDevice"][0]["value"])
+            return False
+
+        manager._post_command = post
+
+        def command(sub_uuid, value):
+            return {"rootUuid": "h", "subDevice": [{"subUuid": sub_uuid, "value": value}]}
+
+        await manager._command_lock.acquire()
+        setpoint = asyncio.create_task(manager.send_device_command(command("h-set", "23.5")))
+        await asyncio.sleep(0)
+        manager.cancel_pending("h", "h-set", turning_off=False)
+        off = asyncio.create_task(manager.send_device_command(command("h-mode", "off")))
+        await asyncio.sleep(0)
+        manager._command_lock.release()
+        await asyncio.gather(setpoint, off)
+        self.assertEqual(posted, ["off"])
 
     async def test_command_after_control_off_still_supersedes(self) -> None:
         # 켜기가 버스에서 기다리는 사이 제어가 꺼지고 끄기가 클라우드로 갔다. 켜기는 클라우드로 가면 안 된다.

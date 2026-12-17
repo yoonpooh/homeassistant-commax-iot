@@ -30,9 +30,6 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
-# cancel_pending 이 버스 명령으로 대신한 클라우드 명령에 남기는 표시
-_REPLACED_BY_BUS = object()
-
 class CommaxApiError(Exception):
     """Raised when the Commax API returns an error."""
 
@@ -93,6 +90,8 @@ class CommaxAuthManager:
         self._authenticated = False
         self._verify_tasks: Dict[tuple, asyncio.Task] = {}
         self._latest_command: Dict[tuple, object] = {}
+        # 버스 명령이 대신한 클라우드 요청의 토큰. 잠금을 기다리던 그 요청은 보내지 않는다.
+        self._replaced_by_bus: set = set()
         self._command_lock = asyncio.Lock()
         self._closed = False
 
@@ -305,14 +304,17 @@ class CommaxAuthManager:
         async with self._command_lock:
             if self._closed:
                 return False
-            # 잠금을 기다리는 사이 버스로 보낸 더 새 명령이 이 명령을 대신했다.
+            # 잠금을 기다리는 사이 버스로 보낸 더 새 명령이 이 요청을 대신했다.
+            # 요청마다 따로 기록해서, 뒤에 온 다른 요청이 표시를 덮어써도 살아나지 않는다.
             # (클라우드 명령끼리는 예전처럼 순서대로 보낸다.)
-            if self._latest_command.get(key) is _REPLACED_BY_BUS:
+            if token in self._replaced_by_bus:
+                self._replaced_by_bus.discard(token)
                 return False
             for pending in list(self._verify_tasks):
                 if pending == key or (turning_off and pending[0] == root):
                     self._verify_tasks.pop(pending).cancel()
             success = await self._post_command(device_data)
+        self._replaced_by_bus.discard(token)
 
         if success and self._latest_command.get(key) is token and not self._closed:
             task = asyncio.create_task(
@@ -331,9 +333,11 @@ class CommaxAuthManager:
         def replaced(key: tuple) -> bool:
             return key[0] == root_uuid and (turning_off or sub_uuid in key[1])
 
-        for key in self._latest_command:
+        for key, token in self._latest_command.items():
             if replaced(key):
-                self._latest_command[key] = _REPLACED_BY_BUS
+                if token is not None:
+                    self._replaced_by_bus.add(token)
+                self._latest_command[key] = None
         for key in list(self._verify_tasks):
             if replaced(key):
                 self._verify_tasks.pop(key).cancel()

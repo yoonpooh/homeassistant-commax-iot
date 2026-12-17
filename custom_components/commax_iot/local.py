@@ -161,7 +161,8 @@ class LocalBusClient:
         self.protected_on: frozenset[int] = frozenset()
         self.send_delay = SEND_DELAY
         self._writer = None
-        self._outbox: Optional[tuple[bytes, asyncio.Future]] = None
+        # (프레임, 보냄 알림, 아직 최신 명령인지)
+        self._outbox: Optional[tuple[bytes, asyncio.Future, Optional[Callable[[], bool]]]] = None
         # 빈 칸 조회 뒤 보내기로 예약한 전송. 그사이 다른 프레임이 오면 취소한다.
         self._send_handle: Optional[asyncio.TimerHandle] = None
         self._control_lock = asyncio.Lock()
@@ -257,9 +258,14 @@ class LocalBusClient:
         self._send_handle = None
         if self._outbox is None or self._writer is None:
             return
-        frame, sent = self._outbox
+        frame, sent, is_current = self._outbox
         if sent.done() or not self.control_enabled or self._is_protected(frame):
             self._outbox = None
+            return
+        if is_current is not None and not is_current():
+            # 빈 칸을 기다리는 사이 같은 기기에 더 새 명령이 왔다. 보내지 않는다.
+            self._outbox = None
+            sent.set_result(None)
             return
         self._outbox = None
         self._writer.write(frame)
@@ -340,8 +346,10 @@ class LocalBusClient:
                 for attempt in range(MAX_SENDS):
                     if is_current is not None and not is_current():
                         return False
-                    sent_at = await self._send(frame)
+                    sent_at = await self._send(frame, is_current)
                     if sent_at is None:
+                        if is_current is not None and not is_current():
+                            return False
                         raise LocalControlError("명령을 보낼 빈 칸을 찾지 못했습니다")
                     last_sent_at = sent_at
                     applied = await self._wait_for(address, target, sent_at)
@@ -384,10 +392,12 @@ class LocalBusClient:
         finally:
             self._control_lock.release()
 
-    async def _send(self, frame: bytes) -> Optional[float]:
+    async def _send(
+        self, frame: bytes, is_current: Optional[Callable[[], bool]] = None
+    ) -> Optional[float]:
         """다음 빈 칸에 보낸다. 보낸 시각, 못 보냈으면 None."""
         sent = asyncio.get_running_loop().create_future()
-        self._outbox = (frame, sent)
+        self._outbox = (frame, sent, is_current)
         try:
             return await asyncio.wait_for(sent, SEND_TIMEOUT)
         except asyncio.TimeoutError:
