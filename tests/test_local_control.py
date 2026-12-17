@@ -330,6 +330,13 @@ class LocalControlTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([item[:4].hex() for item, _ in bus.commands], ["04020481", "04020324"])
             self.assertTrue(client.control_enabled)
 
+    async def test_superseded_command_is_not_sent(self) -> None:
+        async with FakeBus(ALL_OFF) as bus:
+            client = await self.start(bus)
+            self.assertFalse(await client.set_light(5, True, lambda: False))
+            await asyncio.sleep(0.1)
+            self.assertEqual(bus.commands, [])
+
     async def test_disabled_control_writes_nothing(self) -> None:
         async with FakeBus(ALL_OFF) as bus:
             client = await self.start(bus)

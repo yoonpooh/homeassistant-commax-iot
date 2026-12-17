@@ -10,7 +10,8 @@ from tests.ha_stubs import install_homeassistant_stubs
 install_homeassistant_stubs()
 
 from custom_components.commax_iot import CommaxDataUpdateCoordinator, _local_command
-from custom_components.commax_iot.auth import CommaxAuthManager
+from custom_components.commax_iot import _async_update_listener
+from custom_components.commax_iot.auth import _REPLACED_BY_BUS, CommaxAuthManager
 from custom_components.commax_iot.config_flow import CommaxIoTOptionsFlow
 from custom_components.commax_iot.local import LocalAnomalyError
 from custom_components.commax_iot.config_flow import (
@@ -112,7 +113,7 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         client = Mock(control_enabled=True)
         coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
 
-        async def newer_command_arrives(number, on):
+        async def newer_command_arrives(number, on, is_current):
             coordinator._local_sequence[("a", "switchBinary")] += 1
             return False
 
@@ -135,7 +136,7 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         # 끄기를 버스로 기다리는 사이 온도 명령이 왔다. 다른 하위 기기라 끄기는 클라우드로 가야 한다.
         coordinator, client = self.heater_coordinator()
 
-        async def setpoint_arrives(address, frame, target):
+        async def setpoint_arrives(address, frame, target, is_current):
             coordinator._local_sequence[("h", "thermostatSetpoint")] = 1
             return False
 
@@ -146,7 +147,7 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         # 24도를 버스로 기다리는 사이 24.5도가 클라우드로 갔다. 24도가 실패해도 클라우드로 보내면 안 된다.
         coordinator, client = self.heater_coordinator()
 
-        async def half_degree_arrives(address, frame, target):
+        async def half_degree_arrives(address, frame, target, is_current):
             self.assertFalse(await coordinator.async_set_local("h", "thermostatSetpoint", "24.5"))
             return False
 
@@ -171,9 +172,32 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         manager._verify_tasks = {}
         manager.cancel_pending("h", "h-set", turning_off=False)
         self.assertIsNotNone(manager._latest_command[mode])
-        self.assertIsNone(manager._latest_command[setpoint])
+        self.assertIs(manager._latest_command[setpoint], _REPLACED_BY_BUS)
         manager.cancel_pending("h", "h-set", turning_off=True)
-        self.assertIsNone(manager._latest_command[mode])
+        self.assertIs(manager._latest_command[mode], _REPLACED_BY_BUS)
+
+    async def test_command_after_control_off_still_supersedes(self) -> None:
+        # 켜기가 버스에서 기다리는 사이 제어가 꺼지고 끄기가 클라우드로 갔다. 켜기는 클라우드로 가면 안 된다.
+        devices = {"a": light("a", "전등01", "off")}
+        client = Mock(control_enabled=True)
+        coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
+
+        async def control_turned_off_then_off_requested(number, on, is_current):
+            client.control_enabled = False
+            self.assertFalse(await coordinator.async_set_local("a", "switchBinary", "off"))
+            return False
+
+        client.set_light = AsyncMock(side_effect=control_turned_off_then_off_requested)
+        self.assertTrue(await coordinator.async_set_local("a", "switchBinary", "on"))
+
+    async def test_options_change_stops_the_running_client_first(self) -> None:
+        client = Mock(control_enabled=True)
+        hass = Mock()
+        hass.data = {"commax_iot": {"e": {"local_client": client}}}
+        hass.config_entries.async_reload = AsyncMock()
+        await _async_update_listener(hass, Mock(entry_id="e", options={"local_control": True}))
+        self.assertFalse(client.control_enabled)
+        hass.config_entries.async_reload.assert_awaited_once_with("e")
 
     def test_stale_settings_form_does_not_re_enable_control(self) -> None:
         flow = CommaxIoTOptionsFlow.__new__(CommaxIoTOptionsFlow)

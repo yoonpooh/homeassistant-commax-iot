@@ -57,7 +57,7 @@ def _validate_local_options(user_input: dict) -> dict:
     """로컬 연결 입력을 검증해 저장할 옵션으로 바꾼다."""
     transport = user_input.get(CONF_LOCAL_TRANSPORT, LOCAL_TRANSPORT_NONE)
     if transport == LOCAL_TRANSPORT_NONE:
-        return {CONF_LOCAL_TRANSPORT: LOCAL_TRANSPORT_NONE}
+        return {CONF_LOCAL_TRANSPORT: LOCAL_TRANSPORT_NONE, CONF_LOCAL_CONTROL: False}
     if transport != LOCAL_TRANSPORT_TCP:
         raise LocalOptionError("local_invalid_transport")
     host = str(user_input.get(CONF_LOCAL_HOST) or "").strip()

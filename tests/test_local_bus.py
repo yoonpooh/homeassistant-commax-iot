@@ -140,7 +140,11 @@ class ProbeClassificationTest(unittest.TestCase):
 
 class LocalOptionsTest(unittest.TestCase):
     def test_disabled(self) -> None:
-        self.assertEqual(_validate_local_options({"local_transport": "none"}), {"local_transport": "none"})
+        # 연결을 끄면 버스 제어도 끈다. 남겨 두면 옛 연결이 재로드 전에 보낼 수 있다.
+        self.assertEqual(
+            _validate_local_options({"local_transport": "none"}),
+            {"local_transport": "none", "local_control": False},
+        )
 
     def test_tcp(self) -> None:
         self.assertEqual(

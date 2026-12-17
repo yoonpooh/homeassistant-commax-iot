@@ -30,6 +30,9 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
+# cancel_pending 이 버스 명령으로 대신한 클라우드 명령에 남기는 표시
+_REPLACED_BY_BUS = object()
+
 class CommaxApiError(Exception):
     """Raised when the Commax API returns an error."""
 
@@ -302,8 +305,9 @@ class CommaxAuthManager:
         async with self._command_lock:
             if self._closed:
                 return False
-            # 잠금을 기다리는 사이 더 새로운 명령(버스 명령 포함)이 이 명령을 대신했다.
-            if self._latest_command.get(key) is not token:
+            # 잠금을 기다리는 사이 버스로 보낸 더 새 명령이 이 명령을 대신했다.
+            # (클라우드 명령끼리는 예전처럼 순서대로 보낸다.)
+            if self._latest_command.get(key) is _REPLACED_BY_BUS:
                 return False
             for pending in list(self._verify_tasks):
                 if pending == key or (turning_off and pending[0] == root):
@@ -329,7 +333,7 @@ class CommaxAuthManager:
 
         for key in self._latest_command:
             if replaced(key):
-                self._latest_command[key] = None
+                self._latest_command[key] = _REPLACED_BY_BUS
         for key in list(self._verify_tasks):
             if replaced(key):
                 self._verify_tasks.pop(key).cancel()

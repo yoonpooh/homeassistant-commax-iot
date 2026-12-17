@@ -287,14 +287,23 @@ class LocalBusClient:
                 states[address] = {k: v for k, v in reading.values.items() if k in CONTROLLED_SORTS}
         return states
 
-    async def set_light(self, number: int, on: bool) -> bool:
+    async def set_light(
+        self, number: int, on: bool, is_current: Optional[Callable[[], bool]] = None
+    ) -> bool:
         return await self.control(
             BusAddress(Kind.LIGHT, number),
             light_command(number, on, self.protected_on),
             {"switchBinary": "on" if on else "off"},
+            is_current,
         )
 
-    async def control(self, address: BusAddress, frame: bytes, target: Mapping[str, str]) -> bool:
+    async def control(
+        self,
+        address: BusAddress,
+        frame: bytes,
+        target: Mapping[str, str],
+        is_current: Optional[Callable[[], bool]] = None,
+    ) -> bool:
         """제어 프레임을 버스로 보낸다. `target` 값이 반영되면 True, 끝내 반영되지 않으면 False.
 
         한 번에 명령 하나만 보낸다. 반영은 우리가 조회해서 확인하지 않고 월패드의
@@ -304,6 +313,8 @@ class LocalBusClient:
         다른 기기의 오동작은 월패드가 그 기기를 다시 조회해야(최대 약 7.5초) 보인다.
         그래서 결과를 돌려준 뒤에도 모든 기기가 한 번씩 다시 조회될 때까지 뒤에서
         지켜보고, 그동안 다음 명령은 기다린다. 이때 찾은 오동작은 `on_anomaly` 로 알린다.
+
+        `is_current` 가 False 를 돌려주면(같은 기기에 더 새 명령이 왔으면) 더 보내지 않고 False.
         """
         frame = bytes(frame)
         if len(frame) != 8:
@@ -327,6 +338,8 @@ class LocalBusClient:
             last_sent_at = None
             try:
                 for attempt in range(MAX_SENDS):
+                    if is_current is not None and not is_current():
+                        return False
                     sent_at = await self._send(frame)
                     if sent_at is None:
                         raise LocalControlError("명령을 보낼 빈 칸을 찾지 못했습니다")

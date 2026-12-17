@@ -146,10 +146,8 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
     """
     client = (hass.data.get(DOMAIN, {}).get(entry.entry_id) or {}).get("local_client")
     if client is not None:
-        client.control_enabled = client.control_enabled and bool(entry.options.get(CONF_LOCAL_CONTROL))
-        client.protected_on = client.protected_on | frozenset(
-            int(n) for n in entry.options.get(CONF_LOCAL_PROTECTED_ON, [])
-        )
+        # 연결, 맵핑, 보호 목록 중 무엇이 바뀌었든 옛 연결로는 더 보내지 않는다. 새 연결이 새 설정으로 켠다.
+        client.control_enabled = False
     await hass.config_entries.async_reload(entry.entry_id)
 
 
@@ -242,16 +240,18 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
 
         버스로 처리하지 못하면 False 를 돌려 클라우드로 보내게 한다.
         """
-        client = self.local_client
-        address = self._local_address(root_uuid)
-        if client is None or not client.control_enabled or address is None:
-            return False
         # 같은 하위 기기의 앞선 버스 명령이 늦게 실패해 클라우드로 넘어가지 않게 순번을 올린다.
-        # 끄기는 그 기기의 모든 하위 기기 명령을 대신한다. 클라우드로 갈 명령도 순번은 올린다.
+        # 끄기는 그 기기의 모든 하위 기기 명령을 대신한다. 버스 제어가 꺼졌거나 맵핑이 없어
+        # 클라우드로 갈 명령도 새 명령이므로 순번은 항상 먼저 올린다.
         turning_off = value == "off"
         for key in [k for k in self._local_sequence if k[0] == root_uuid and turning_off] + [(root_uuid, sort)]:
             self._local_sequence[key] = self._local_sequence.get(key, 0) + 1
         sequence = self._local_sequence[(root_uuid, sort)]
+
+        client = self.local_client
+        address = self._local_address(root_uuid)
+        if client is None or not client.control_enabled or address is None:
+            return False
 
         is_light = address.kind is Kind.LIGHT and sort == "switchBinary"
         try:
@@ -268,11 +268,14 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
             root_uuid, subdevice.get("subUuid") if subdevice else None, turning_off=turning_off
         )
         try:
+            def current() -> bool:
+                return self._local_sequence.get((root_uuid, sort)) == sequence
+
             if is_light:
                 # 조명 프레임은 켜기 금지 목록을 아는 set_light 가 만든다.
-                applied = await client.set_light(address.number, value == "on")
+                applied = await client.set_light(address.number, value == "on", current)
             else:
-                applied = await client.control(address, *command)
+                applied = await client.control(address, *command, current)
         except (LocalControlError, ProtectedDeviceError, ValueError) as err:
             _LOGGER.info("버스로 처리하지 않고 클라우드로 보냅니다: %s", err)
             applied = False
