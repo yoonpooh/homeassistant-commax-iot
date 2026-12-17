@@ -12,7 +12,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .auth import BusBackup, CommaxApiError, CommaxAuthManager, _normalize as _normalize_value
+from .auth import BusBackup, CommaxApiError, CommaxAuthManager
 from .const import (
     COMMAND_SETTLE_SECONDS,
     CONF_LOCAL_CONTROL,
@@ -215,13 +215,14 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         values = {}
         for sort, value in reading.values.items():
             commanded = self._commanded_at.get((root_uuid, sort))
-            # 명령 값과 같은 버스 값(버스로 반영을 확인한 값 등)은 언제든 쓴다. 다른 값은 명령 뒤
-            # 기기가 바뀔 시간을 준 다음에 받은 것만 쓴다. 그 전 값은 기기가 아직 안 바뀐 상태일 수 있다.
-            if (
-                commanded is None
-                or _normalize_value(value) == _normalize_value(commanded[1])
-                or self.local_client.reading_since(reading.address, commanded[0] + COMMAND_SETTLE_SECONDS)
+            # 명령이 받아들여진 뒤 기기가 바뀔 시간 동안은 명령 값을 보여준다. 그 전 버스 값은 기기가
+            # 아직 안 바뀐 상태이고, 그사이 새로고침한 클라우드 값도 낡았을 수 있다. 둘 중 어느 쪽이
+            # 보여도 엔티티가 다음 명령(풍량 되돌리기, 켠 뒤 온도)을 이미 그 값이라며 건너뛴다.
+            if commanded is not None and not self.local_client.reading_since(
+                reading.address, commanded[0] + COMMAND_SETTLE_SECONDS
             ):
+                values[sort] = commanded[1]
+            else:
                 values[sort] = value
         return values
 

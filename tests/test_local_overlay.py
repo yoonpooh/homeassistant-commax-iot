@@ -214,6 +214,7 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
         update_subdevice_value(coordinator, "a", "a-sw", "on")
         seen[0] = time.monotonic() + 1  # 명령 1초 뒤 월패드가 아직 꺼짐을 보고했다
+        devices["a"]["subDevice"][0]["value"] = "off"  # 새로고침한 클라우드도 아직 예전 값이다
         self.assertEqual(coordinator.get_device_by_uuid("a")["subDevice"][0]["value"], "on")
         seen[0] = time.monotonic() + 16  # 기기가 바뀔 시간이 지나도 꺼짐이면 그게 실제 상태다
         self.assertEqual(coordinator.get_device_by_uuid("a")["subDevice"][0]["value"], "off")
