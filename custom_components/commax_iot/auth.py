@@ -92,6 +92,8 @@ class CommaxAuthManager:
         self._latest_command: Dict[tuple, object] = {}
         # 버스 명령이 대신한 클라우드 요청의 토큰. 잠금을 기다리던 그 요청은 보내지 않는다.
         self._replaced_by_bus: set = set()
+        # 잠금을 기다리는 클라우드 요청 {토큰: 키}
+        self._waiting: Dict[object, tuple] = {}
         self._command_lock = asyncio.Lock()
         self._closed = False
 
@@ -301,7 +303,12 @@ class CommaxAuthManager:
                     self._latest_command[other] = None
 
         # 전송을 직렬화해 재전송 중인 이전 명령이 새 명령보다 늦게 나가지 않게 한다
-        async with self._command_lock:
+        self._waiting[token] = key
+        try:
+            await self._command_lock.acquire()
+        finally:
+            self._waiting.pop(token, None)
+        try:
             if self._closed:
                 return False
             # 잠금을 기다리는 사이 버스로 보낸 더 새 명령이 이 요청을 대신했다.
@@ -314,7 +321,9 @@ class CommaxAuthManager:
                 if pending == key or (turning_off and pending[0] == root):
                     self._verify_tasks.pop(pending).cancel()
             success = await self._post_command(device_data)
-        self._replaced_by_bus.discard(token)
+        finally:
+            self._command_lock.release()
+            self._replaced_by_bus.discard(token)
 
         if success and self._latest_command.get(key) is token and not self._closed:
             task = asyncio.create_task(
@@ -333,11 +342,13 @@ class CommaxAuthManager:
         def replaced(key: tuple) -> bool:
             return key[0] == root_uuid and (turning_off or sub_uuid in key[1])
 
-        for key, token in self._latest_command.items():
+        for key in self._latest_command:
             if replaced(key):
-                if token is not None:
-                    self._replaced_by_bus.add(token)
                 self._latest_command[key] = None
+        # 잠금을 기다리는 요청만 기록한다. 끝난 요청은 기록할 필요가 없고, 기록하면 쌓이기만 한다.
+        for token, key in self._waiting.items():
+            if replaced(key):
+                self._replaced_by_bus.add(token)
         for key in list(self._verify_tasks):
             if replaced(key):
                 self._verify_tasks.pop(key).cancel()

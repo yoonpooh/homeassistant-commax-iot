@@ -173,6 +173,7 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         manager._latest_command = {mode: mode_token, setpoint: setpoint_token}
         manager._verify_tasks = {}
         manager._replaced_by_bus = set()
+        manager._waiting = {mode_token: mode, setpoint_token: setpoint}
         manager.cancel_pending("h", "h-set", turning_off=False)
         self.assertIs(manager._latest_command[mode], mode_token)
         self.assertEqual(manager._replaced_by_bus, {setpoint_token})
@@ -184,6 +185,7 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         # 끄기가 표시를 덮어써도 23.5도는 나가면 안 된다.
         manager = CommaxAuthManager.__new__(CommaxAuthManager)
         manager._latest_command, manager._verify_tasks, manager._replaced_by_bus = {}, {}, set()
+        manager._waiting = {}
         manager._command_lock = asyncio.Lock()
         manager._closed = False
         posted = []
@@ -206,6 +208,7 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         manager._command_lock.release()
         await asyncio.gather(setpoint, off)
         self.assertEqual(posted, ["off"])
+        self.assertEqual((manager._replaced_by_bus, manager._waiting), (set(), {}))
 
     async def test_command_after_control_off_still_supersedes(self) -> None:
         # 켜기가 버스에서 기다리는 사이 제어가 꺼지고 끄기가 클라우드로 갔다. 켜기는 클라우드로 가면 안 된다.
