@@ -315,13 +315,20 @@ class CommaxAuthManager:
             task.add_done_callback(lambda done: self._forget_verify(key, done))
         return success
 
-    def cancel_pending(self, root_uuid: str) -> None:
-        """이 기기의 클라우드 재전송을 모두 멈춘다. 버스로 새 명령을 보내기 전에 부른다."""
+    def cancel_pending(self, root_uuid: str, sub_uuid: Optional[str], *, turning_off: bool) -> None:
+        """버스로 새 명령을 보내기 전에, 그 명령이 대신하는 클라우드 재전송을 멈춘다.
+
+        같은 하위 기기의 재전송만 멈춘다. 끄는 명령이면 send_device_command 처럼 그 기기의
+        다른 재전송(모드·풍량·온도)도 멈춘다.
+        """
+        def replaced(key: tuple) -> bool:
+            return key[0] == root_uuid and (turning_off or sub_uuid in key[1])
+
         for key in self._latest_command:
-            if key[0] == root_uuid:
+            if replaced(key):
                 self._latest_command[key] = None
         for key in list(self._verify_tasks):
-            if key[0] == root_uuid:
+            if replaced(key):
                 self._verify_tasks.pop(key).cancel()
 
     def _forget_verify(self, key: tuple, task: asyncio.Task) -> None:

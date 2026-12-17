@@ -30,7 +30,7 @@ from .const import (
     LOCAL_TRANSPORT_TCP,
     PLATFORMS,
 )
-from .device import CLOUD_KINDS, overlay_values
+from .device import CLOUD_KINDS, find_subdevice, overlay_values
 from .local import LocalAnomalyError, LocalBusClient, LocalControlError, address_label
 from .rs485 import (
     BusAddress,
@@ -166,6 +166,8 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         self.local_client: LocalBusClient | None = None
         self.local_map: dict[str, int] = {}
         self.entry: ConfigEntry | None = None
+        # 기기마다 마지막 버스 명령 번호. 늦게 끝난 이전 명령이 클라우드로 넘어가지 않게 한다.
+        self._local_sequence: dict[str, int] = {}
 
     async def _async_update_data(self):
         """데이터 업데이트"""
@@ -231,22 +233,37 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         address = self._local_address(root_uuid)
         if client is None or not client.control_enabled or address is None:
             return False
-        # 이 기기에 남은 클라우드 재전송이 버스로 보낸 새 명령을 되돌리지 않게 한다.
-        self.auth_manager.cancel_pending(root_uuid)
+        is_light = address.kind is Kind.LIGHT and sort == "switchBinary"
         try:
-            if address.kind is Kind.LIGHT and sort == "switchBinary":
-                # 조명 프레임은 켜기 금지 목록을 아는 set_light 가 만든다.
-                applied = await client.set_light(address.number, value == "on")
-            elif (command := _local_command(address, sort, value)) is not None:
-                applied = await client.control(address, *command)
-            else:
-                return False
-        except (LocalControlError, ProtectedDeviceError, ValueError) as err:
+            command = None if is_light else _local_command(address, sort, value)
+        except ValueError as err:
             _LOGGER.info("버스로 처리하지 않고 클라우드로 보냅니다: %s", err)
             return False
+        if not is_light and command is None:
+            return False
+
+        # 이 명령이 대신하는 클라우드 재전송이 버스로 보낸 새 값을 되돌리지 않게 한다.
+        subdevice = find_subdevice(self.data[root_uuid], sort, read_write=False)
+        self.auth_manager.cancel_pending(
+            root_uuid, subdevice.get("subUuid") if subdevice else None, turning_off=value == "off"
+        )
+        sequence = self._local_sequence[root_uuid] = self._local_sequence.get(root_uuid, 0) + 1
+        try:
+            if is_light:
+                # 조명 프레임은 켜기 금지 목록을 아는 set_light 가 만든다.
+                applied = await client.set_light(address.number, value == "on")
+            else:
+                applied = await client.control(address, *command)
+        except (LocalControlError, ProtectedDeviceError, ValueError) as err:
+            _LOGGER.info("버스로 처리하지 않고 클라우드로 보냅니다: %s", err)
+            applied = False
         except LocalAnomalyError as err:
             self.handle_local_anomaly(address_label(address), err)
-            return False
+            applied = False
+        if self._local_sequence.get(root_uuid) != sequence:
+            # 기다리는 사이 같은 기기에 새 명령이 왔다. 이 명령을 클라우드로 보내면 새 명령을 되돌린다.
+            _LOGGER.info("같은 기기에 새 명령이 와서 이전 명령은 클라우드로 보내지 않습니다")
+            return True
         if applied:
             self.async_update_listeners()
         return applied

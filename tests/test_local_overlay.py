@@ -10,6 +10,8 @@ from tests.ha_stubs import install_homeassistant_stubs
 install_homeassistant_stubs()
 
 from custom_components.commax_iot import CommaxDataUpdateCoordinator, _local_command
+from custom_components.commax_iot.auth import CommaxAuthManager
+from custom_components.commax_iot.config_flow import CommaxIoTOptionsFlow
 from custom_components.commax_iot.local import LocalAnomalyError
 from custom_components.commax_iot.config_flow import (
     LocalOptionError,
@@ -102,7 +104,52 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         client.set_light = AsyncMock(return_value=True)
         coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
         self.assertTrue(await coordinator.async_set_local("a", "switchBinary", "off"))
-        coordinator.auth_manager.cancel_pending.assert_called_once_with("a")
+        coordinator.auth_manager.cancel_pending.assert_called_once_with("a", "a-sw", turning_off=True)
+
+    async def test_superseded_command_does_not_fall_back_to_cloud(self) -> None:
+        # 켜기가 버스에서 실패하는 사이 끄기가 왔다. 켜기를 클라우드로 보내면 끄기를 되돌린다.
+        devices = {"a": light("a", "전등01", "off")}
+        client = Mock(control_enabled=True)
+        coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
+
+        async def newer_command_arrives(number, on):
+            coordinator._local_sequence["a"] += 1
+            return False
+
+        client.set_light = AsyncMock(side_effect=newer_command_arrives)
+        self.assertTrue(await coordinator.async_set_local("a", "switchBinary", "on"))
+
+    async def test_cloud_bound_setpoint_keeps_other_cloud_retries(self) -> None:
+        heater = {
+            "rootUuid": "h",
+            "commaxDevice": "boiler",
+            "subDevice": [{"subUuid": "h-set", "sort": "thermostatSetpoint", "type": "readWrite", "value": "24"}],
+        }
+        client = Mock(control_enabled=True)
+        coordinator = make_coordinator({"h": heater}, cloud_ok=True, client=client, local_map={"h": 1})
+        self.assertFalse(await coordinator.async_set_local("h", "thermostatSetpoint", "24.5"))
+        coordinator.auth_manager.cancel_pending.assert_not_called()
+
+    def test_cancel_pending_only_replaces_the_same_subdevice(self) -> None:
+        manager = CommaxAuthManager.__new__(CommaxAuthManager)
+        mode, setpoint = ("h", ("h-mode",)), ("h", ("h-set",))
+        manager._latest_command = {mode: object(), setpoint: object()}
+        manager._verify_tasks = {}
+        manager.cancel_pending("h", "h-set", turning_off=False)
+        self.assertIsNotNone(manager._latest_command[mode])
+        self.assertIsNone(manager._latest_command[setpoint])
+        manager.cancel_pending("h", "h-set", turning_off=True)
+        self.assertIsNone(manager._latest_command[mode])
+
+    def test_stale_settings_form_does_not_re_enable_control(self) -> None:
+        flow = CommaxIoTOptionsFlow.__new__(CommaxIoTOptionsFlow)
+        flow.config_entry = Mock(options={"local_control": False, "local_map": {"a": 1}})
+        flow._control_shown = True  # 화면을 열 때는 켜져 있었고, 그사이 오동작 감지가 껐다
+        flow.async_create_entry = Mock()
+        flow._save_settings({"local_control": True, "update_interval": 5})
+        flow.async_create_entry.assert_called_once_with(
+            title="", data={"local_control": False, "local_map": {"a": 1}, "update_interval": 5}
+        )
 
     async def test_anomaly_turns_control_off_in_options(self) -> None:
         coordinator = make_coordinator({}, cloud_ok=True)

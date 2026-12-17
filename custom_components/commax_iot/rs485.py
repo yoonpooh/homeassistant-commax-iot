@@ -144,6 +144,11 @@ class FrameSplitter:
         self.frames = 0
         self.dropped_bytes = 0
 
+    @property
+    def buffered(self) -> int:
+        """아직 프레임이 되지 못한 바이트 수."""
+        return len(self._buffer)
+
     def reset(self) -> None:
         """연결이 끊겼다. 남은 조각을 다음 연결의 바이트와 잇지 않는다."""
         self._buffer.clear()
@@ -241,27 +246,45 @@ class BusMonitor:
     # 조회 칸 -> 바로 다음에 온 적이 있는 조회 칸들. 프레임이 빠지거나 다시 연결하면
     # 틀린 짝이 섞일 수 있어서, 하나라도 응답하는 칸이면 보내지 않는 쪽으로 쓴다.
     successors: dict[bytes, set[bytes]] = field(default_factory=dict)
+    # 방금 처리한 프레임이 해석된 응답이면 그 기기와, 그 기기 응답을 그 전에 받은 시각.
+    # 오래 끊겼다 같은 값으로 돌아온 기기를 알릴 때 쓴다.
+    last_address: Optional[BusAddress] = None
+    previous_seen_at: Optional[float] = None
     _pending: dict[int, bytes] = field(default_factory=dict)
     _last_slot: Optional[bytes] = None
 
     def handle(self, frame: bytes, now: float = 0.0) -> Optional[BusReading]:
         """프레임 하나를 처리한다. 상태가 바뀐 기기가 있으면 그 값을 돌려준다."""
+        self.last_address = self.previous_seen_at = None
         if len(frame) != FRAME_LENGTH:
             return None
         command = frame[0]
         if command & RESPONSE_BIT:
             query = self._pending.pop(command & ~RESPONSE_BIT, None)
             if query is not None:
-                self.slots[query].responses += 1
+                stats = self.slots[query]
+                stats.queries += 1
+                stats.responses += 1
             return self._update(frame, now)
         slot = frame[:3]
-        self.slots.setdefault(slot, SlotStats()).queries += 1
+        # 조회는 결과를 안 뒤에 센다. 응답이 왔거나, 응답 없이 다음 조회가 왔을 때다.
+        # 연결이 끊겨 결과를 모르는 조회를 응답 없음으로 세면 기기 칸을 빈 칸으로 믿게 된다.
+        self._close_unanswered(command)
+        self.slots.setdefault(slot, SlotStats())
         self._pending[command] = slot
         if command not in UNSCHEDULED_COMMANDS:
             if self._last_slot is not None:
                 self.successors.setdefault(self._last_slot, set()).add(slot)
             self._last_slot = slot
         return None
+
+    def _close_unanswered(self, command: int) -> None:
+        if command in UNSCHEDULED_COMMANDS:
+            closing = [command] if command in self._pending else []
+        else:
+            closing = [c for c in self._pending if c not in UNSCHEDULED_COMMANDS]
+        for pending in closing:
+            self.slots[self._pending.pop(pending)].queries += 1
 
     def reset_sequence(self) -> None:
         """연결이 끊겼다. 끊기기 전 조회와 다음 연결의 조회를 짝짓지 않는다."""
@@ -273,6 +296,8 @@ class BusMonitor:
         reading = parser(frame) if parser else None
         if reading is None:
             return None
+        self.last_address = reading.address
+        self.previous_seen_at = self.seen_at.get(reading.address)
         self.seen_at[reading.address] = now
         if self.readings.get(reading.address) == reading:
             return None

@@ -56,6 +56,17 @@ class SendSlotTest(unittest.TestCase):
         monitor.handle(frame(0x30, 0x09))
         self.assertNotIn(bytes.fromhex("300f00"), monitor.send_slots())
 
+    def test_query_cut_by_reconnect_is_not_counted_as_silent(self) -> None:
+        # 가스 10 01 조회 직후 두 번 끊겼다. 결과를 모르는 조회를 무응답으로 세면 30 0F 가 열린다.
+        monitor = BusMonitor()
+        for _ in range(3):
+            monitor.handle(frame(0x30, 0x0E))
+            monitor.handle(frame(0x30, 0x0F))
+            monitor.handle(frame(0x10, 0x01))
+            monitor.reset_sequence()
+        self.assertEqual(monitor.slots[bytes.fromhex("100100")].queries, 0)
+        self.assertNotIn(bytes.fromhex("300f00"), monitor.send_slots())
+
     def test_light_command_frames(self) -> None:
         self.assertEqual(light_command(7, False, frozenset()), bytes.fromhex("3107000000000038"))
         self.assertEqual(light_command(5, True, frozenset({6, 8})), bytes.fromhex("3105010000000037"))
@@ -83,6 +94,25 @@ class ScheduledSendTest(unittest.IsolatedAsyncioTestCase):
         client._handle_frame(frame(0x30, 0x0A))
         await asyncio.sleep(0.05)
         self.assertEqual(len(writes), 1)
+
+    async def test_partial_response_cancels_the_send(self) -> None:
+        client = LocalBusClient("127.0.0.1", 0)
+        client.control_enabled = True
+        client.send_delay = 0.02
+        for item in FrameSplitter().feed(CAPTURE):
+            client.monitor.handle(item)
+        writes = []
+        client._writer = type("W", (), {"write": lambda self, data: writes.append(data)})()
+        client._outbox = (light_command(5, True, frozenset()), asyncio.get_running_loop().create_future())
+        reader = asyncio.StreamReader()
+        listening = asyncio.create_task(client._listen(reader))
+        reader.feed_data(frame(0x30, 0x09))
+        await asyncio.sleep(0.005)
+        reader.feed_data(frame(0xB0, 0, 0x09)[:7])  # 응답이 들어오는 중
+        await asyncio.sleep(0.05)
+        self.assertEqual(writes, [])
+        reader.feed_eof()
+        await listening
 
     async def test_cancelled_command_is_not_sent(self) -> None:
         client = LocalBusClient("127.0.0.1", 0)

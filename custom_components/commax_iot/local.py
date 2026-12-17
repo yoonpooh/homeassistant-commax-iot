@@ -206,9 +206,13 @@ class LocalBusClient:
         """연결이 끊길 때까지 읽는다. 프레임을 하나라도 받았으면 True."""
         got_frame = False
         while data := await reader.read(READ_SIZE):
+            # 바이트가 하나라도 오면 그 칸은 비지 않았다. 프레임이 다 오기 전에도 예약을 취소한다.
+            self._cancel_scheduled_send()
             for frame in self.splitter.feed(data):
                 got_frame = True
                 self._handle_frame(frame)
+            if self.splitter.buffered:
+                self._cancel_scheduled_send()
         return got_frame
 
     def _handle_frame(self, frame: bytes) -> None:
@@ -225,12 +229,23 @@ class LocalBusClient:
                 self.send_delay, self._flush_outbox
             )
         if reading is None:
+            # 값은 그대로라 바뀐 기록에는 넣지 않고, 엔티티만 다시 버스 값을 쓰게 알린다.
+            revived = self._revived(now)
+            if revived is not None and self._on_reading is not None:
+                self._on_reading(revived)
             return
         if reading.address in self._known:
             self.recent_changes.append((now, reading))
         self._known.add(reading.address)
         if self._on_reading is not None:
             self._on_reading(reading)
+
+    def _revived(self, now: float) -> Optional[BusReading]:
+        """값은 그대로지만 FRESH_SECONDS 넘게 끊겼다 돌아온 응답. 엔티티가 다시 버스 값을 쓰게 알린다."""
+        address, previous = self.monitor.last_address, self.monitor.previous_seen_at
+        if address is None or previous is None or now - previous <= FRESH_SECONDS:
+            return None
+        return self.monitor.readings.get(address)
 
     def _cancel_scheduled_send(self) -> None:
         if self._send_handle is not None:
@@ -290,6 +305,8 @@ class LocalBusClient:
         그래서 결과를 돌려준 뒤에도 모든 기기가 한 번씩 다시 조회될 때까지 뒤에서
         지켜보고, 그동안 다음 명령은 기다린다. 이때 찾은 오동작은 `on_anomaly` 로 알린다.
         """
+        if len(frame) != 8:
+            raise ValueError("제어 프레임은 8바이트 하나여야 합니다")
         if self._is_protected(frame):
             raise ProtectedDeviceError(f"{address_label(address)}은 켜기 금지 목록에 있습니다")
         if not self.control_enabled or self._writer is None:

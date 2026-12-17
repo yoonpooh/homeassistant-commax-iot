@@ -254,6 +254,8 @@ class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
         super().__init__(config_entry)
         self._pending_options: dict = {}
         self._discovered_text = ""
+        # 설정 화면을 보여줄 때 로컬 제어가 켜져 있었는지
+        self._control_shown = False
 
     async def async_step_init(self, user_input=None):
         """옵션 메뉴."""
@@ -275,13 +277,9 @@ class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
             except (TypeError, ValueError):
                 errors["base"] = "invalid_interval"
             else:
-                options = {
-                    **self.config_entry.options,
-                    CONF_UPDATE_INTERVAL: update_interval,
-                    **local_options,
-                }
+                options = {CONF_UPDATE_INTERVAL: update_interval, **local_options}
                 if local_options[CONF_LOCAL_TRANSPORT] == LOCAL_TRANSPORT_NONE:
-                    return self.async_create_entry(title="", data=options)
+                    return self._save_settings(options)
                 result = await probe(local_options[CONF_LOCAL_HOST], local_options[CONF_LOCAL_PORT])
                 if result.error:
                     errors["base"] = result.error
@@ -290,6 +288,7 @@ class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
                     self._discovered_text = _describe_discovered(result.discovered)
                     return await self.async_step_local_result()
 
+        self._control_shown = bool(self.config_entry.options.get(CONF_LOCAL_CONTROL))
         return self.async_show_form(
             step_id="settings",
             data_schema=vol.Schema(
@@ -329,12 +328,22 @@ class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
     async def async_step_local_result(self, user_input=None):
         """연결 확인에서 찾은 기기를 보여주고 저장한다."""
         if user_input is not None:
-            return self.async_create_entry(title="", data=self._pending_options)
+            return self._save_settings(self._pending_options)
         return self.async_show_form(
             step_id="local_result",
             data_schema=vol.Schema({}),
             description_placeholders={"discovered": self._discovered_text},
         )
+
+    def _save_settings(self, edited: dict):
+        """설정 화면 값만 지금 옵션 위에 덮어 저장한다.
+
+        화면을 연 동안 오동작 감지가 로컬 제어를 껐으면, 화면에 남은 켜짐으로 되살리지 않는다.
+        """
+        options = {**self.config_entry.options, **edited}
+        if self._control_shown and not self.config_entry.options.get(CONF_LOCAL_CONTROL):
+            options[CONF_LOCAL_CONTROL] = False
+        return self.async_create_entry(title="", data=options)
 
     async def async_step_local_map(self, user_input=None):
         """클라우드 기기와 버스 번호를 잇는다."""
