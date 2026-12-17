@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import unittest
 from unittest import mock
 
@@ -13,6 +14,7 @@ install_homeassistant_stubs()
 from custom_components.commax_iot import auth, fan, switch  # noqa: E402
 from custom_components.commax_iot.auth import BusBackup  # noqa: E402
 from custom_components.commax_iot.const import COMMAND_URL  # noqa: E402
+from custom_components.commax_iot.rs485 import BusReading  # noqa: E402
 from tests.test_command_retry import (  # noqa: E402
     ROOT,
     SUB,
@@ -81,7 +83,7 @@ class SlowBus:
         return None
 
     def fresh_reading(self, address):
-        return None
+        return BusReading(address, {"switchBinary": "off"})
 
     async def set_light(self, number, on, is_current, since=None):
         self.waiting.set()
@@ -372,6 +374,23 @@ class CloudFirstTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(first, second)
 
         self.assertGreaterEqual(bus.send.await_args.args[0], released)
+
+    async def test_bus_backup_does_not_count_time_spent_signing_in(self) -> None:
+        server = RejectingCommax()
+        manager = self._manager(server)
+        signed_in = []
+
+        async def slow_sign_in():
+            await asyncio.sleep(0.02)
+            signed_in.append(time.monotonic())
+            return "t"
+
+        manager.get_access_token = slow_sign_in
+        bus = backup()
+
+        await manager.send_device_command(_command("off"), backup=bus)
+
+        self.assertGreaterEqual(bus.send.await_args.args[0], signed_in[0])
 
     async def test_fan_mode_has_no_bus_backup(self) -> None:
         entity = fan.CommaxFan.__new__(fan.CommaxFan)

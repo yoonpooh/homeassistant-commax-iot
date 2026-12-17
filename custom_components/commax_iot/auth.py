@@ -106,6 +106,8 @@ class CommaxAuthManager:
         self._authenticated = False
         self._verify_tasks: Dict[tuple, asyncio.Task] = {}
         self._latest_command: Dict[tuple, object] = {}
+        # 마지막 명령 POST 를 실제로 보내기 시작한 시각. 인증을 기다린 시간은 넣지 않는다.
+        self._post_started = 0.0
         self._command_lock = asyncio.Lock()
         self._closed = False
 
@@ -328,11 +330,12 @@ class CommaxAuthManager:
             for pending in list(self._verify_tasks):
                 if pending == key or (turning_off and pending[0] == root):
                     self._verify_tasks.pop(pending).cancel()
-            posted_at = time.monotonic()
+            self._post_started = time.monotonic()
             # 백업이 있을 때만 응답을 오래 기다리지 않는다. 없으면 예전처럼 기다린다.
             success = await self._post_command(
                 device_data, timeout=COMMAND_TIMEOUT if backup is not None else None
             )
+            posted_at = self._post_started
 
         if not success:
             # 클라우드가 받지 않은 명령은 클라우드로 다시 보내지 않는다(예전과 같다). 버스로 한 번 보낸다.
@@ -408,9 +411,9 @@ class CommaxAuthManager:
                     len(delays),
                     device_data.get("nickname"),
                 )
-                posted_at = time.monotonic()
+                self._post_started = time.monotonic()
                 accepted = await self._post_command(device_data)
-                sent_at = time.monotonic()
+                posted_at, sent_at = self._post_started, time.monotonic()
                 if not accepted and (not extra_light_off_retry or attempt < len(delays)):
                     return
 
@@ -513,6 +516,7 @@ class CommaxAuthManager:
                 }
             }
 
+            self._post_started = time.monotonic()
             async with self._session.post(
                 COMMAND_URL, json=command_data, headers=headers
             ) as response:

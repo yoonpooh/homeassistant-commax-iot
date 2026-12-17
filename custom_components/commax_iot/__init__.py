@@ -1,6 +1,7 @@
 """Commax IoT 통합 구성요소"""
 import asyncio
 import logging
+import time
 from datetime import timedelta
 
 from homeassistant.components import persistent_notification
@@ -180,6 +181,8 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         self.entry: ConfigEntry | None = None
         # (기기, 하위 기기 종류)마다 마지막 명령 번호. 늦게 끝난 이전 명령이 클라우드로 넘어가지 않게 한다.
         self._local_sequence: dict[tuple[str, str], int] = {}
+        # 하위 기기마다 HA 에서 마지막으로 명령을 시작한 시각(time.monotonic)
+        self._commanded_at: dict[tuple[str, str], float] = {}
 
     async def _async_update_data(self):
         """데이터 업데이트"""
@@ -192,10 +195,22 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         return {device["rootUuid"]: device for device in devices if device.get("rootUuid")}
 
     def get_device_by_uuid(self, root_uuid: str):
-        """UUID로 디바이스 조회. 버스에서 최근에 받은 값이 있으면 그 값을 덮어쓴다."""
+        """UUID로 디바이스 조회. 버스에서 최근에 받은 값이 있으면 그 값을 덮어쓴다.
+
+        HA 에서 명령을 보낸 하위 기기는 그 뒤에 받은 버스 값만 덮어쓴다. 클라우드가 먼저
+        바꿨으면 그 전 버스 값은 낡아서, 덮어쓰면 다음 명령(온도·풍량)을 잘못 건너뛴다.
+        """
         device = (self.data or {}).get(root_uuid)
         reading = self._local_reading(root_uuid) if device else None
-        return overlay_values(device, reading.values) if reading else device
+        if reading is None:
+            return device
+        values = {
+            sort: value
+            for sort, value in reading.values.items()
+            if (root_uuid, sort) not in self._commanded_at
+            or self.local_client.reading_since(reading.address, self._commanded_at[(root_uuid, sort)])
+        }
+        return overlay_values(device, values) if values else device
 
     def device_available(self, root_uuid: str) -> bool:
         """클라우드 갱신이 성공했거나 버스 값이 신선하면 사용 가능하다."""
@@ -250,10 +265,14 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         for key in [k for k in self._local_sequence if k[0] == root_uuid and turning_off] + [(root_uuid, sort)]:
             self._local_sequence[key] = self._local_sequence.get(key, 0) + 1
         sequence = self._local_sequence[(root_uuid, sort)]
+        self._commanded_at[(root_uuid, sort)] = time.monotonic()
 
         client = self.local_client
         address = self._local_address(root_uuid)
         if client is None or not client.control_enabled or not client.connected or address is None:
+            return None
+        if client.fresh_reading(address) is None:
+            # 최근 상태가 없으면 송신기가 보내지 않는다. 백업 없이 클라우드 동작을 그대로 따른다.
             return None
         is_light = address.kind is Kind.LIGHT and sort == "switchBinary"
         try:
