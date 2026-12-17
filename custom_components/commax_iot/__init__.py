@@ -12,7 +12,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .auth import BusBackup, CommaxApiError, CommaxAuthManager
+from .auth import BusBackup, CommaxApiError, CommaxAuthManager, _normalize as _normalize_value
 from .const import (
     CONF_LOCAL_CONTROL,
     CONF_LOCAL_HOST,
@@ -182,7 +182,9 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         # (기기, 하위 기기 종류)마다 마지막 명령 번호. 늦게 끝난 이전 명령이 클라우드로 넘어가지 않게 한다.
         self._local_sequence: dict[tuple[str, str], int] = {}
         # 하위 기기마다 HA 명령이 마지막으로 받아들여진 시각(time.monotonic)
-        self._commanded_at: dict[tuple[str, str], float] = {}
+        self._commanded_at: dict[tuple[str, str], tuple[float, str]] = {}
+        # 마지막 점검 때 엔티티에 보이던 버스 값
+        self._shown: dict[str, tuple] = {}
 
     async def _async_update_data(self):
         """데이터 업데이트"""
@@ -209,17 +211,24 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         reading = self._local_reading(root_uuid)
         if reading is None:
             return {}
-        return {
-            sort: value
-            for sort, value in reading.values.items()
-            if (root_uuid, sort) not in self._commanded_at
-            or self.local_client.reading_since(reading.address, self._commanded_at[(root_uuid, sort)])
-        }
+        values = {}
+        for sort, value in reading.values.items():
+            commanded = self._commanded_at.get((root_uuid, sort))
+            # 명령 전 버스 값이라도 명령 값과 같으면(버스로 반영을 확인한 값 등) 그대로 쓴다.
+            if (
+                commanded is None
+                or _normalize_value(value) == _normalize_value(commanded[1])
+                or self.local_client.reading_since(reading.address, commanded[0])
+            ):
+                values[sort] = value
+        return values
 
-    def mark_commanded(self, root_uuid: str, sort: str | None) -> None:
-        """클라우드나 버스가 이 하위 기기 명령을 받아들였다. 그 전 버스 값은 덮지 않는다."""
+    def mark_commanded(self, root_uuid: str, sort: str | None, value: str) -> None:
+        """클라우드나 버스가 이 하위 기기 명령을 받아들였다. 그 전 버스 값은 명령 값과 다르면 덮지 않는다."""
         if sort:
-            self._commanded_at[(root_uuid, sort)] = time.monotonic()
+            self._commanded_at[(root_uuid, sort)] = (time.monotonic(), value)
+            # 다음 점검에서 버스 값이 다시 보이면 값이 전과 같아도 엔티티를 갱신하게 한다.
+            self._shown.pop(root_uuid, None)
 
     def device_available(self, root_uuid: str) -> bool:
         """클라우드 갱신이 성공했거나 버스 값이 신선하면 사용 가능하다."""
@@ -253,15 +262,11 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
         버스 값이 같은 채로 신선함이 바뀌거나, 명령 뒤 처음으로 버스 값을 다시 덮게 되면
         handle_local_reading 이 불리지 않아서 따로 본다.
         """
-        shown: frozenset = frozenset()
         while True:
             await asyncio.sleep(FRESHNESS_CHECK_SECONDS)
-            now = frozenset(
-                (root_uuid, tuple(sorted(self._bus_values(root_uuid).items())))
-                for root_uuid in self.local_map
-            )
-            if now != shown:
-                shown = now
+            now = {root_uuid: tuple(sorted(self._bus_values(root_uuid).items())) for root_uuid in self.local_map}
+            if now != self._shown:
+                self._shown = now
                 self.async_update_listeners()
 
     def bus_backup(self, root_uuid: str, sort: str, value: str) -> BusBackup | None:

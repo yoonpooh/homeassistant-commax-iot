@@ -63,7 +63,7 @@ def update_subdevice_value(coordinator, root_uuid: str, sub_uuid: Optional[str],
     if subdevice is None:
         return False
     subdevice["value"] = value
-    coordinator.mark_commanded(root_uuid, subdevice.get("sort"))
+    coordinator.mark_commanded(root_uuid, subdevice.get("sort"), value)
     return True
 
 

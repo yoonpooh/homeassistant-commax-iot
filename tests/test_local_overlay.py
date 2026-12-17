@@ -264,6 +264,35 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(coordinator.async_update_listeners.call_count, before)
         self.assertEqual(coordinator.get_device_by_uuid("a")["subDevice"][0]["value"], "off")
 
+    def test_bus_confirmed_value_still_shows_over_a_stale_cloud_list(self) -> None:
+        # 클라우드가 거절해 버스로 켰다. 확인한 버스 켜짐은 명령보다 먼저 받았어도 보여야 한다.
+        devices = {"a": light("a", "전등01", "off")}
+        client = FakeClient({BusAddress(Kind.LIGHT, 1): "on"})
+        client.reading_since = lambda address, since: None
+        coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
+        update_subdevice_value(coordinator, "a", "a-sw", "on")
+        devices["a"]["subDevice"][0]["value"] = "off"  # 다음 클라우드 목록이 예전 꺼짐을 돌려줬다
+        self.assertEqual(coordinator.get_device_by_uuid("a")["subDevice"][0]["value"], "on")
+
+    async def test_entities_refresh_when_a_command_lands_between_checks(self) -> None:
+        # 점검 때 버스 꺼짐 → 켜기 수락(가려짐) → 다음 점검 때 다시 꺼짐. 값이 같아도 갱신해야 한다.
+        devices = {"a": light("a", "전등01", "on")}
+        client = FakeClient({BusAddress(Kind.LIGHT, 1): "off"})
+        polled_again = [False]
+        client.reading_since = lambda address, since: polled_again[0] or None
+        coordinator = make_coordinator(devices, cloud_ok=True, client=client, local_map={"a": 1})
+        with patch("custom_components.commax_iot.FRESHNESS_CHECK_SECONDS", 0):
+            watcher = asyncio.create_task(coordinator.async_watch_local_freshness())
+            for _ in range(3):
+                await asyncio.sleep(0)
+            update_subdevice_value(coordinator, "a", "a-sw", "on")
+            polled_again[0] = True
+            before = coordinator.async_update_listeners.call_count
+            for _ in range(3):
+                await asyncio.sleep(0)
+            watcher.cancel()
+        self.assertGreater(coordinator.async_update_listeners.call_count, before)
+
     async def test_bus_backup_keeps_its_address_when_the_cloud_list_drops_the_device(self) -> None:
         devices = {"a": light("a", "전등01", "on")}
         client = Mock(control_enabled=True, connected=True, protected_on=frozenset(), fresh_reading=Mock(return_value=object()))
