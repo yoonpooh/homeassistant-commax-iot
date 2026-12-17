@@ -223,6 +223,8 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         heater = {
             "rootUuid": "h",
             "nickname": "보일러01",
+            "commaxDevice": "boiler",
+            "rootDevice": "thermostat",
             "subDevice": [
                 {"subUuid": "h-mode", "sort": "thermostatMode", "type": "readWrite", "value": "heat"},
                 {"subUuid": "h-set", "sort": "thermostatSetpoint", "type": "readWrite", "value": "22"},
@@ -233,6 +235,7 @@ class LocalSafetyTest(unittest.IsolatedAsyncioTestCase):
         client.reading_since = lambda address, since: None
         coordinator = make_coordinator({"h": heater}, cloud_ok=True, client=client, local_map={"h": 1})
         update_subdevice_value(coordinator, "h", "h-set", "26")  # 수락됐지만 반영 안 됨
+        heater["subDevice"][1]["value"] = "22"  # 새로고침한 클라우드는 아직 22
         self.assertEqual(coordinator.get_device_by_uuid("h")["subDevice"][1]["value"], "26")
         update_subdevice_value(coordinator, "h", "h-mode", "off")
         heater["subDevice"][1]["value"] = "22"
