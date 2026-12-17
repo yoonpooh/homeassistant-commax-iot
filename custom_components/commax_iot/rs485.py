@@ -102,6 +102,8 @@ def parse_light(frame: bytes) -> Optional[BusReading]:
 RESPONSE_PARSERS = {
     0xB0: parse_light,
 }
+# 상태를 읽을 수 있는 종류. 맵핑 화면에는 이 종류만 나온다.
+READABLE_KINDS = frozenset({Kind.LIGHT})
 
 
 @dataclass
@@ -120,9 +122,11 @@ class BusMonitor:
 
     slots: dict[bytes, SlotStats] = field(default_factory=dict)
     readings: dict[BusAddress, BusReading] = field(default_factory=dict)
+    # 기기 응답을 마지막으로 받은 시각. 값이 그대로여도 갱신한다.
+    seen_at: dict[BusAddress, float] = field(default_factory=dict)
     _pending: dict[int, bytes] = field(default_factory=dict)
 
-    def handle(self, frame: bytes) -> Optional[BusReading]:
+    def handle(self, frame: bytes, now: float = 0.0) -> Optional[BusReading]:
         """프레임 하나를 처리한다. 상태가 바뀐 기기가 있으면 그 값을 돌려준다."""
         if len(frame) != FRAME_LENGTH:
             return None
@@ -131,16 +135,19 @@ class BusMonitor:
             query = self._pending.pop(command & ~RESPONSE_BIT, None)
             if query is not None:
                 self.slots[query].responses += 1
-            return self._update(frame)
+            return self._update(frame, now)
         slot = frame[:3]
         self.slots.setdefault(slot, SlotStats()).queries += 1
         self._pending[command] = slot
         return None
 
-    def _update(self, frame: bytes) -> Optional[BusReading]:
+    def _update(self, frame: bytes, now: float) -> Optional[BusReading]:
         parser = RESPONSE_PARSERS.get(frame[0])
         reading = parser(frame) if parser else None
-        if reading is None or self.readings.get(reading.address) == reading:
+        if reading is None:
+            return None
+        self.seen_at[reading.address] = now
+        if self.readings.get(reading.address) == reading:
             return None
         self.readings[reading.address] = reading
         return reading

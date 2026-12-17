@@ -1,0 +1,123 @@
+"""버스 값이 클라우드 값을 덮어쓰는지와 맵핑 입력 검증."""
+
+from __future__ import annotations
+
+import unittest
+from unittest.mock import Mock
+
+from tests.ha_stubs import install_homeassistant_stubs
+
+install_homeassistant_stubs()
+
+from custom_components.commax_iot import CommaxDataUpdateCoordinator
+from custom_components.commax_iot.config_flow import (
+    LocalOptionError,
+    _build_local_map,
+    _suggest_number,
+)
+from custom_components.commax_iot.device import overlay_values
+from custom_components.commax_iot.rs485 import BusAddress, BusReading, Kind
+from custom_components.commax_iot.switch import CommaxSwitch
+
+
+def light(root_uuid: str, nickname: str, value: str) -> dict:
+    return {
+        "rootUuid": root_uuid,
+        "nickname": nickname,
+        "commaxDevice": "light",
+        "rootDevice": "switch",
+        "subDevice": [
+            {"subUuid": f"{root_uuid}-sw", "sort": "switchBinary", "type": "readWrite", "value": value}
+        ],
+    }
+
+
+class FakeClient:
+    """신선한 버스 값만 돌려주는 LocalBusClient 대역."""
+
+    def __init__(self, readings: dict[BusAddress, str]) -> None:
+        self.readings = readings
+
+    def fresh_reading(self, address: BusAddress):
+        value = self.readings.get(address)
+        return None if value is None else BusReading(address, {"switchBinary": value})
+
+
+def make_coordinator(devices: dict, *, cloud_ok: bool, client=None, local_map=None):
+    coordinator = CommaxDataUpdateCoordinator(None, Mock(), update_interval=30)
+    coordinator.data = devices
+    coordinator.last_update_success = cloud_ok
+    coordinator.local_client = client
+    coordinator.local_map = local_map or {}
+    coordinator.async_update_listeners = Mock()
+    return coordinator
+
+
+class OverlayTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # 클라우드는 12-16 16시 값에 멈춰 1번을 꺼짐으로 알고 있다.
+        self.devices = {"a": light("a", "전등01", "off"), "b": light("b", "전등02", "off")}
+
+    def test_overlay_does_not_touch_the_cloud_copy(self) -> None:
+        original = self.devices["a"]
+        changed = overlay_values(original, {"switchBinary": "on"})
+        self.assertEqual(changed["subDevice"][0]["value"], "on")
+        self.assertEqual(original["subDevice"][0]["value"], "off")
+
+    def test_fresh_bus_value_wins_for_mapped_device(self) -> None:
+        client = FakeClient({BusAddress(Kind.LIGHT, 1): "on", BusAddress(Kind.LIGHT, 2): "on"})
+        coordinator = make_coordinator(self.devices, cloud_ok=True, client=client, local_map={"a": 1})
+        self.assertEqual(coordinator.get_device_by_uuid("a")["subDevice"][0]["value"], "on")
+        # 맵핑하지 않은 기기는 버스에 값이 있어도 클라우드 값을 쓴다.
+        self.assertEqual(coordinator.get_device_by_uuid("b")["subDevice"][0]["value"], "off")
+
+    def test_stale_bus_value_falls_back_to_cloud(self) -> None:
+        coordinator = make_coordinator(
+            self.devices, cloud_ok=True, client=FakeClient({}), local_map={"a": 1}
+        )
+        self.assertEqual(coordinator.get_device_by_uuid("a")["subDevice"][0]["value"], "off")
+
+    def test_switch_stays_available_on_bus_when_cloud_is_down(self) -> None:
+        client = FakeClient({BusAddress(Kind.LIGHT, 1): "on"})
+        coordinator = make_coordinator(self.devices, cloud_ok=False, client=client, local_map={"a": 1})
+        mapped = CommaxSwitch(coordinator, Mock(), self.devices["a"])
+        unmapped = CommaxSwitch(coordinator, Mock(), self.devices["b"])
+        self.assertTrue(mapped.available)
+        self.assertTrue(mapped.is_on)
+        self.assertFalse(unmapped.available)
+
+    def test_bus_change_refreshes_entities_only_when_mapped(self) -> None:
+        coordinator = make_coordinator(self.devices, cloud_ok=True, local_map={"a": 1})
+        coordinator.handle_local_reading(BusReading(BusAddress(Kind.LIGHT, 6), {"switchBinary": "on"}))
+        coordinator.async_update_listeners.assert_not_called()
+        coordinator.handle_local_reading(BusReading(BusAddress(Kind.LIGHT, 1), {"switchBinary": "on"}))
+        coordinator.async_update_listeners.assert_called_once()
+
+
+class MappingInputTest(unittest.TestCase):
+    FIELDS = {
+        "거실 천장등 1": ("a", Kind.LIGHT),
+        "거실 천장등 2": ("b", Kind.LIGHT),
+        "주방 식탁등": ("c", Kind.LIGHT),
+    }
+
+    def test_builds_map_and_skips_unmapped(self) -> None:
+        self.assertEqual(
+            _build_local_map(self.FIELDS, {"거실 천장등 1": "1", "거실 천장등 2": "2", "주방 식탁등": "0"}),
+            {"a": 1, "b": 2},
+        )
+
+    def test_rejects_duplicate_numbers(self) -> None:
+        with self.assertRaises(LocalOptionError) as ctx:
+            _build_local_map(self.FIELDS, {"거실 천장등 1": "5", "주방 식탁등": "5"})
+        self.assertEqual(str(ctx.exception), "local_duplicate_number")
+
+    def test_suggests_number_from_default_light_name(self) -> None:
+        self.assertEqual(_suggest_number(light("a", "전등05", "off")), 5)
+        self.assertEqual(_suggest_number(light("a", "전등 12", "off")), 12)
+        self.assertIsNone(_suggest_number(light("a", "거실등", "off")))
+        self.assertIsNone(_suggest_number({"commaxDevice": "boiler", "nickname": "전등01"}))
+
+
+if __name__ == "__main__":
+    unittest.main()

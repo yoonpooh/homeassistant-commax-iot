@@ -104,7 +104,9 @@ class CommaxSwitch(CoordinatorEntity, SwitchEntity):
     @property
     def available(self) -> bool:
         """디바이스가 사용 가능한지 반환"""
-        return self.coordinator.last_update_success and self._switch_subdevice is not None
+        return self._switch_subdevice is not None and self.coordinator.device_available(
+            self._root_uuid
+        )
 
     @property
     def current_power_w(self) -> Optional[float]:

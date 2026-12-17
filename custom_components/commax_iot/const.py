@@ -20,6 +20,7 @@ CONF_UPDATE_INTERVAL = "update_interval"
 CONF_LOCAL_TRANSPORT = "local_transport"
 CONF_LOCAL_HOST = "local_host"
 CONF_LOCAL_PORT = "local_port"
+CONF_LOCAL_MAP = "local_map"  # 클라우드 rootUuid -> 버스 번호
 
 # 월패드 RS485 로컬 연결 방식
 LOCAL_TRANSPORT_NONE = "none"

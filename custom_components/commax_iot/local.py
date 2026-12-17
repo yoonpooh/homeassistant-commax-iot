@@ -7,10 +7,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from .rs485 import BusMonitor, BusReading, FrameSplitter, Kind
+from .rs485 import BusAddress, BusMonitor, BusReading, FrameSplitter, Kind
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -20,6 +21,8 @@ RECONNECT_MIN = 1
 RECONNECT_MAX = 60
 # 월패드가 모든 번호를 한 바퀴 조회하는 데 약 7.5초 걸린다. 한 바퀴보다 길게 듣는다.
 PROBE_SECONDS = 10
+# 버스 값이 이 시간 안에 들어왔으면 클라우드 값보다 믿는다. 조회 두 바퀴.
+FRESH_SECONDS = 15
 
 
 def classify_probe(received: int, frames: int, dropped_bytes: int) -> Optional[str]:
@@ -103,7 +106,17 @@ class LocalBusClient:
         self.splitter = FrameSplitter()
         self.connected = False
         self.last_frame_at: Optional[float] = None
+        # 최근 상태 변화. 맵핑 화면에서 어느 번호가 방금 바뀌었는지 보여줄 때 쓴다.
+        self.recent_changes: deque[tuple[float, BusReading]] = deque(maxlen=10)
+        self._known: set[BusAddress] = set()
         self._on_reading = on_reading
+
+    def fresh_reading(self, address: BusAddress) -> Optional[BusReading]:
+        """최근 FRESH_SECONDS 안에 받은 값만 돌려준다."""
+        seen = self.monitor.seen_at.get(address)
+        if seen is None or time.monotonic() - seen > FRESH_SECONDS:
+            return None
+        return self.monitor.readings.get(address)
 
     async def run(self) -> None:
         delay = RECONNECT_MIN
@@ -132,9 +145,14 @@ class LocalBusClient:
         while data := await reader.read(READ_SIZE):
             for frame in self.splitter.feed(data):
                 got_frame = True
-                self.last_frame_at = time.monotonic()
-                reading = self.monitor.handle(frame)
-                if reading is not None and self._on_reading is not None:
+                now = self.last_frame_at = time.monotonic()
+                reading = self.monitor.handle(frame, now)
+                if reading is None:
+                    continue
+                if reading.address in self._known:
+                    self.recent_changes.append((now, reading))
+                self._known.add(reading.address)
+                if self._on_reading is not None:
                     self._on_reading(reading)
         return got_frame
 

@@ -26,6 +26,9 @@ def install_homeassistant_stubs() -> None:
     helpers = types.ModuleType("homeassistant.helpers")
     aiohttp_client = types.ModuleType("homeassistant.helpers.aiohttp_client")
     selector = types.ModuleType("homeassistant.helpers.selector")
+    entity_registry = types.ModuleType("homeassistant.helpers.entity_registry")
+    storage = types.ModuleType("homeassistant.helpers.storage")
+    exceptions = types.ModuleType("homeassistant.exceptions")
     entity = types.ModuleType("homeassistant.helpers.entity")
     entity_platform = types.ModuleType("homeassistant.helpers.entity_platform")
     update_coordinator = types.ModuleType("homeassistant.helpers.update_coordinator")
@@ -173,6 +176,22 @@ def install_homeassistant_stubs() -> None:
     class SelectSelectorMode:
         DROPDOWN = "dropdown"
 
+    class SelectOptionDict(dict):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+
+    class ConfigEntryNotReady(Exception):
+        pass
+
+    class Store:
+        def __init__(self, hass, version, key):
+            self.key = key
+
+    selector.SelectOptionDict = SelectOptionDict
+    entity_registry.async_get = lambda hass: None
+    storage.Store = Store
+    exceptions.ConfigEntryNotReady = ConfigEntryNotReady
+    helpers.entity_registry = entity_registry
     selector.SelectSelector = SelectSelector
     selector.SelectSelectorConfig = SelectSelectorConfig
     selector.SelectSelectorMode = SelectSelectorMode
@@ -211,6 +230,9 @@ def install_homeassistant_stubs() -> None:
             "homeassistant.helpers": helpers,
             "homeassistant.helpers.aiohttp_client": aiohttp_client,
             "homeassistant.helpers.selector": selector,
+            "homeassistant.helpers.entity_registry": entity_registry,
+            "homeassistant.helpers.storage": storage,
+            "homeassistant.exceptions": exceptions,
             "homeassistant.helpers.entity": entity,
             "homeassistant.helpers.entity_platform": entity_platform,
             "homeassistant.helpers.update_coordinator": update_coordinator,

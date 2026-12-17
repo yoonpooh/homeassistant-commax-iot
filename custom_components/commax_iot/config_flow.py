@@ -1,16 +1,20 @@
 """Commax IoT 설정 흐름"""
 import logging
+import re
+import time
 import uuid
 
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_NAME
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .auth import CommaxApiError, CommaxAuthManager, CommaxAuthenticationError
 from .const import (
     CONF_LOCAL_HOST,
+    CONF_LOCAL_MAP,
     CONF_LOCAL_PORT,
     CONF_LOCAL_TRANSPORT,
     CONF_MOBILE_UUID,
@@ -25,8 +29,9 @@ from .const import (
     LOCAL_TRANSPORT_TCP,
     NAME,
 )
+from .device import CLOUD_KINDS
 from .local import probe
-from .rs485 import Kind
+from .rs485 import READABLE_KINDS, BusAddress, Kind
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -178,6 +183,37 @@ class CommaxIoTConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
 
+NOT_MAPPED = "0"
+_LIGHT_NICKNAME = re.compile(r"^전등\s*0*(\d+)$")
+
+
+def _suggest_number(device: dict) -> int | None:
+    """클라우드 기본 이름(예: 전등05)에 번호가 있으면 그 번호를 제안한다."""
+    if CLOUD_KINDS.get(device.get("commaxDevice")) is not Kind.LIGHT:
+        return None
+    match = _LIGHT_NICKNAME.match(str(device.get("nickname") or "").strip())
+    return int(match.group(1)) if match else None
+
+
+def _build_local_map(fields: dict, user_input: dict) -> dict:
+    """맵핑 화면 입력을 {rootUuid: 번호} 로 바꾼다. 같은 번호를 두 기기에 줄 수 없다."""
+    local_map: dict[str, int] = {}
+    used: dict[tuple, str] = {}
+    for key, (root_uuid, kind) in fields.items():
+        number = int(user_input.get(key, NOT_MAPPED))
+        if not number:
+            continue
+        if (kind, number) in used:
+            raise LocalOptionError("local_duplicate_number")
+        used[(kind, number)] = root_uuid
+        local_map[root_uuid] = number
+    return local_map
+
+
+def _seconds_ago(now: float, then: float) -> str:
+    return f"{int(now - then)}초 전"
+
+
 class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
     """Commax IoT 옵션 설정 흐름."""
 
@@ -187,6 +223,10 @@ class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
         self._discovered_text = ""
 
     async def async_step_init(self, user_input=None):
+        """옵션 메뉴."""
+        return self.async_show_menu(step_id="init", menu_options=["settings", "local_map"])
+
+    async def async_step_settings(self, user_input=None):
         """업데이트 간격과 월패드 RS485 로컬 연결을 설정한다."""
         errors = {}
         current = {**self.config_entry.data, **self.config_entry.options, **(user_input or {})}
@@ -202,7 +242,11 @@ class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
             except (TypeError, ValueError):
                 errors["base"] = "invalid_interval"
             else:
-                options = {CONF_UPDATE_INTERVAL: update_interval, **local_options}
+                options = {
+                    **self.config_entry.options,
+                    CONF_UPDATE_INTERVAL: update_interval,
+                    **local_options,
+                }
                 if local_options[CONF_LOCAL_TRANSPORT] == LOCAL_TRANSPORT_NONE:
                     return self.async_create_entry(title="", data=options)
                 result = await probe(local_options[CONF_LOCAL_HOST], local_options[CONF_LOCAL_PORT])
@@ -214,7 +258,7 @@ class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
                     return await self.async_step_local_result()
 
         return self.async_show_form(
-            step_id="init",
+            step_id="settings",
             data_schema=vol.Schema(
                 {
                     vol.Required(
@@ -249,3 +293,76 @@ class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
             data_schema=vol.Schema({}),
             description_placeholders={"discovered": self._discovered_text},
         )
+
+    async def async_step_local_map(self, user_input=None):
+        """클라우드 기기와 버스 번호를 잇는다."""
+        data = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id) or {}
+        client = data.get("local_client")
+        coordinator = data.get("coordinator")
+        if client is None or coordinator is None:
+            return self.async_abort(reason="local_not_running")
+
+        fields = self._map_fields(coordinator.data or {})
+        if not fields:
+            return self.async_abort(reason="local_nothing_to_map")
+
+        errors = {}
+        current_map = self.config_entry.options.get(CONF_LOCAL_MAP, {})
+        defaults = {
+            key: str(current_map.get(root_uuid) or _suggest_number(coordinator.data[root_uuid]) or 0)
+            for key, (root_uuid, _) in fields.items()
+        }
+        if user_input is not None:
+            refresh = user_input.pop("refresh", False)
+            defaults.update({key: str(value) for key, value in user_input.items() if key in fields})
+            if not refresh:
+                try:
+                    local_map = _build_local_map(fields, user_input)
+                except LocalOptionError as err:
+                    errors["base"] = str(err)
+                else:
+                    return self.async_create_entry(
+                        title="", data={**self.config_entry.options, CONF_LOCAL_MAP: local_map}
+                    )
+
+        discovered = client.monitor.discovered()
+        schema = {}
+        for key, (_, kind) in fields.items():
+            choices = [selector.SelectOptionDict(value=NOT_MAPPED, label="연결 안 함")]
+            for number in discovered.get(kind, []):
+                reading = client.fresh_reading(BusAddress(kind, number))
+                state = {"on": " · 지금 켜짐", "off": " · 지금 꺼짐"}.get(
+                    reading.values.get("switchBinary") if reading else None, ""
+                )
+                choices.append(selector.SelectOptionDict(value=str(number), label=f"{number}번{state}"))
+            schema[vol.Optional(key, default=defaults[key])] = selector.SelectSelector(
+                selector.SelectSelectorConfig(options=choices, mode=selector.SelectSelectorMode.DROPDOWN)
+            )
+        schema[vol.Optional("refresh", default=False)] = bool
+
+        now = time.monotonic()
+        recent = [
+            f"{reading.address.number}번 {'켜짐' if reading.values.get('switchBinary') == 'on' else '꺼짐'} ({_seconds_ago(now, at)})"
+            for at, reading in reversed(client.recent_changes)
+            if reading.address.kind in READABLE_KINDS
+        ]
+        return self.async_show_form(
+            step_id="local_map",
+            data_schema=vol.Schema(schema),
+            errors=errors,
+            description_placeholders={"recent": ", ".join(recent[:5]) or "없음"},
+        )
+
+    def _map_fields(self, devices: dict) -> dict:
+        """맵핑할 수 있는 기기마다 화면 필드 이름 -> (rootUuid, 버스 종류)."""
+        registry = er.async_get(self.hass)
+        fields = {}
+        for root_uuid, device in sorted(devices.items(), key=lambda item: str(item[1].get("nickname"))):
+            kind = CLOUD_KINDS.get(device.get("commaxDevice"))
+            if kind not in READABLE_KINDS:
+                continue
+            entity_id = registry.async_get_entity_id("switch", DOMAIN, f"{DOMAIN}_{root_uuid}_switch")
+            state = self.hass.states.get(entity_id) if entity_id else None
+            name = state.name if state else device.get("nickname") or root_uuid
+            fields[f"{name} ({entity_id or device.get('nickname')})"] = (root_uuid, kind)
+        return fields

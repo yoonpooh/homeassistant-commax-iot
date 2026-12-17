@@ -3,13 +3,16 @@ import logging
 from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .auth import CommaxApiError, CommaxAuthManager
 from .const import (
     CONF_LOCAL_HOST,
+    CONF_LOCAL_MAP,
     CONF_LOCAL_PORT,
     CONF_LOCAL_TRANSPORT,
     CONF_MOBILE_UUID,
@@ -23,7 +26,9 @@ from .const import (
     LOCAL_TRANSPORT_TCP,
     PLATFORMS,
 )
+from .device import CLOUD_KINDS, overlay_values
 from .local import LocalBusClient
+from .rs485 import BusAddress, BusReading
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -61,15 +66,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         auth_manager,
         update_interval=_get_update_interval(entry),
     )
+    coordinator.local_map = {
+        root_uuid: int(number) for root_uuid, number in entry.options.get(CONF_LOCAL_MAP, {}).items()
+    }
+    coordinator.local_client = _start_local_client(hass, entry, coordinator)
 
-    await coordinator.async_config_entry_first_refresh()
+    # 마지막으로 받은 클라우드 기기 목록. 클라우드가 죽은 채로 재시작해도 엔티티를 만들 수 있게 한다.
+    store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.devices")
+    try:
+        await coordinator.async_config_entry_first_refresh()
+    except ConfigEntryNotReady:
+        cached = await store.async_load()
+        if not cached:
+            raise
+        _LOGGER.warning("Commax 클라우드에 연결할 수 없어 마지막으로 받은 기기 목록으로 시작합니다")
+        coordinator.async_set_updated_data(cached)
+        coordinator.last_update_success = False
+    else:
+        await store.async_save(coordinator.data)
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
 
     hass.data[DOMAIN][entry.entry_id] = {
         "coordinator": coordinator,
         "auth_manager": auth_manager,
-        "local_client": _start_local_client(hass, entry),
+        "local_client": coordinator.local_client,
     }
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -77,13 +98,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-def _start_local_client(hass: HomeAssistant, entry: ConfigEntry) -> LocalBusClient | None:
+def _start_local_client(
+    hass: HomeAssistant, entry: ConfigEntry, coordinator: "CommaxDataUpdateCoordinator"
+) -> LocalBusClient | None:
     """옵션에 RS485 로컬 연결이 있으면 버스 수신을 시작한다. 언로드 때 함께 멈춘다."""
     if entry.options.get(CONF_LOCAL_TRANSPORT) != LOCAL_TRANSPORT_TCP:
         return None
     client = LocalBusClient(
         entry.options[CONF_LOCAL_HOST],
         entry.options.get(CONF_LOCAL_PORT, DEFAULT_LOCAL_PORT),
+        on_reading=coordinator.handle_local_reading,
     )
     entry.async_create_background_task(hass, client.run(), f"{DOMAIN}_local_bus")
     return client
@@ -114,27 +138,42 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
             update_interval=timedelta(seconds=update_interval),
         )
         self.auth_manager = auth_manager
-        self._devices = {}
+        self.local_client: LocalBusClient | None = None
+        self.local_map: dict[str, int] = {}
 
     async def _async_update_data(self):
         """데이터 업데이트"""
         try:
             devices = await self.auth_manager.get_device_list()
-
-            device_data = {}
-            for device in devices:
-                root_uuid = device.get("rootUuid")
-                if root_uuid:
-                    device_data[root_uuid] = device
-
-            self._devices = device_data
-            return device_data
-
         except CommaxApiError as err:
             raise UpdateFailed(f"Commax API 오류: {err}") from err
         except Exception as err:
             raise UpdateFailed(f"데이터 업데이트 실패: {err}") from err
+        return {device["rootUuid"]: device for device in devices if device.get("rootUuid")}
 
     def get_device_by_uuid(self, root_uuid: str):
-        """UUID로 디바이스 조회"""
-        return self._devices.get(root_uuid)
+        """UUID로 디바이스 조회. 버스에서 최근에 받은 값이 있으면 그 값을 덮어쓴다."""
+        device = (self.data or {}).get(root_uuid)
+        reading = self._local_reading(root_uuid, device)
+        return overlay_values(device, reading.values) if reading else device
+
+    def device_available(self, root_uuid: str) -> bool:
+        """클라우드 갱신이 성공했거나 버스 값이 신선하면 사용 가능하다."""
+        if self.last_update_success:
+            return True
+        return self._local_reading(root_uuid, (self.data or {}).get(root_uuid)) is not None
+
+    def _local_reading(self, root_uuid: str, device: dict | None) -> BusReading | None:
+        if device is None or self.local_client is None:
+            return None
+        number = self.local_map.get(root_uuid)
+        kind = CLOUD_KINDS.get(device.get("commaxDevice"))
+        if not number or kind is None:
+            return None
+        return self.local_client.fresh_reading(BusAddress(kind, number))
+
+    @callback
+    def handle_local_reading(self, reading: BusReading) -> None:
+        """맵핑된 기기의 버스 값이 바뀌면 엔티티를 바로 갱신한다."""
+        if reading.address.number in self.local_map.values():
+            self.async_update_listeners()

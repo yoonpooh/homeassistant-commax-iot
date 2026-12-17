@@ -1,5 +1,26 @@
 import asyncio
-from typing import Optional
+from typing import Mapping, Optional
+
+from .rs485 import Kind
+
+# 클라우드 기기 종류 -> 버스 기기 종류
+CLOUD_KINDS = {
+    "light": Kind.LIGHT,
+    "boiler": Kind.HEATER,
+    "standbyPowerSwitch": Kind.OUTLET,
+    "fanSystem": Kind.FAN,
+}
+
+
+def overlay_values(device: dict, values: Mapping[str, str]) -> dict:
+    """하위 기기 값 일부를 바꾼 사본을 만든다. 원본은 건드리지 않는다."""
+    return {
+        **device,
+        "subDevice": [
+            {**sub, "value": values[sub.get("sort")]} if sub.get("sort") in values else sub
+            for sub in device.get("subDevice", [])
+        ],
+    }
 
 
 def find_subdevice(device: dict, sort: str, read_write: bool = True) -> Optional[dict]:
