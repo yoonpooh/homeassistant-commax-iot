@@ -169,7 +169,7 @@ class CommaxSwitch(CoordinatorEntity, SwitchEntity):
 
     async def _send_command(self, value: str) -> None:
         """디바이스 제어 명령 전송. 버스 제어가 켜져 있으면 버스로 먼저 보낸다."""
-        if await self.coordinator.async_set_local(self._root_uuid, value):
+        if await self.coordinator.async_set_local(self._root_uuid, SUBDEVICE_SWITCH_BINARY, value):
             self.async_write_ha_state()
             return
 

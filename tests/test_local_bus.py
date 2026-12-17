@@ -107,9 +107,22 @@ class BusMonitorTest(unittest.TestCase):
         )
         # 처음 8개는 첫 상태, 그 뒤로 5번이 켜졌다가 꺼졌다.
         self.assertEqual(
-            [(r.address.number, r.values["switchBinary"]) for r in changes[8:]],
+            [(r.address.number, r.values["switchBinary"]) for r in changes if r.address.kind is Kind.LIGHT][8:],
             [(5, "on"), (5, "off")],
         )
+
+    def test_heater_and_fan_states_from_capture(self) -> None:
+        _, monitor, _ = replay(CAPTURE)
+        heaters = {
+            address.number: reading.values
+            for address, reading in monitor.readings.items()
+            if address.kind is Kind.HEATER
+        }
+        self.assertEqual(sorted(heaters), [1, 2, 3, 4])
+        for values in heaters.values():
+            self.assertIn(values["thermostatMode"], ("heat", "off"))
+            self.assertTrue(values["thermostatSetpoint"].isdigit())
+        self.assertIn("switchBinary", monitor.readings[BusAddress(Kind.FAN, 1)].values)
 
     def test_unknown_light_value_is_ignored(self) -> None:
         monitor = BusMonitor()

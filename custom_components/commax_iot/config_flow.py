@@ -32,7 +32,7 @@ from .const import (
     NAME,
 )
 from .device import CLOUD_KINDS
-from .local import probe
+from .local import KIND_LABELS, address_label, probe
 from .rs485 import READABLE_KINDS, BusAddress, Kind
 
 _LOGGER = logging.getLogger(__name__)
@@ -90,19 +90,10 @@ def _parse_protected(text) -> list[int]:
     return sorted(numbers)
 
 
-_KIND_LABELS = {
-    Kind.LIGHT: "조명",
-    Kind.HEATER: "난방",
-    Kind.OUTLET: "콘센트",
-    Kind.FAN: "환기",
-    Kind.GAS: "가스",
-}
-
-
 def _describe_discovered(discovered: dict) -> str:
     """찾은 기기를 사람이 읽을 한 줄씩으로 만든다."""
     lines = [
-        f"{_KIND_LABELS[kind]}: {', '.join(str(n) for n in numbers)}번"
+        f"{KIND_LABELS[kind]}: {', '.join(str(n) for n in numbers)}번"
         for kind, numbers in sorted(discovered.items(), key=lambda item: list(Kind).index(item[0]))
     ]
     return "\n".join(lines) or "응답한 기기가 없습니다."
@@ -204,15 +195,36 @@ class CommaxIoTConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 NOT_MAPPED = "0"
-_LIGHT_NICKNAME = re.compile(r"^전등\s*0*(\d+)$")
+# 클라우드 기본 이름(예: 전등05, 보일러02, 환기01)
+_DEFAULT_NICKNAMES = {
+    Kind.LIGHT: re.compile(r"^전등\s*0*(\d+)$"),
+    Kind.HEATER: re.compile(r"^보일러\s*0*(\d+)$"),
+    Kind.FAN: re.compile(r"^환기\s*0*(\d+)$"),
+}
+# 종류별 엔티티 도메인과 unique_id 꼬리
+_ENTITY_IDS = {
+    Kind.LIGHT: ("switch", "switch"),
+    Kind.HEATER: ("climate", "climate"),
+    Kind.FAN: ("fan", "fan"),
+}
 
 
 def _suggest_number(device: dict) -> int | None:
-    """클라우드 기본 이름(예: 전등05)에 번호가 있으면 그 번호를 제안한다."""
-    if CLOUD_KINDS.get(device.get("commaxDevice")) is not Kind.LIGHT:
-        return None
-    match = _LIGHT_NICKNAME.match(str(device.get("nickname") or "").strip())
+    """클라우드 기본 이름에 번호가 있으면 그 번호를 제안한다."""
+    pattern = _DEFAULT_NICKNAMES.get(CLOUD_KINDS.get(device.get("commaxDevice")))
+    match = pattern.match(str(device.get("nickname") or "").strip()) if pattern else None
     return int(match.group(1)) if match else None
+
+
+def _state_label(values) -> str:
+    """버스 값을 맵핑 화면에 보일 짧은 말로 바꾼다. 예: 켜짐, 난방 26도."""
+    if "thermostatMode" in values:
+        mode = "난방" if values["thermostatMode"] == "heat" else "꺼짐"
+        return f"{mode} {values.get('thermostatSetpoint', '?')}도"
+    if values.get("switchBinary") == "on":
+        speed = {"low": " 약", "medium": " 중", "high": " 강"}.get(values.get("fanSpeed"), "")
+        return f"켜짐{speed}"
+    return "꺼짐"
 
 
 def _build_local_map(fields: dict, user_input: dict) -> dict:
@@ -360,9 +372,7 @@ class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
             choices = [selector.SelectOptionDict(value=NOT_MAPPED, label="연결 안 함")]
             for number in discovered.get(kind, []):
                 reading = client.fresh_reading(BusAddress(kind, number))
-                state = {"on": " · 지금 켜짐", "off": " · 지금 꺼짐"}.get(
-                    reading.values.get("switchBinary") if reading else None, ""
-                )
+                state = f" · 지금 {_state_label(reading.values)}" if reading else ""
                 choices.append(selector.SelectOptionDict(value=str(number), label=f"{number}번{state}"))
             schema[vol.Optional(key, default=defaults[key])] = selector.SelectSelector(
                 selector.SelectSelectorConfig(options=choices, mode=selector.SelectSelectorMode.DROPDOWN)
@@ -371,7 +381,7 @@ class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
 
         now = time.monotonic()
         recent = [
-            f"{reading.address.number}번 {'켜짐' if reading.values.get('switchBinary') == 'on' else '꺼짐'} ({_seconds_ago(now, at)})"
+            f"{address_label(reading.address)} {_state_label(reading.values)} ({_seconds_ago(now, at)})"
             for at, reading in reversed(client.recent_changes)
             if reading.address.kind in READABLE_KINDS
         ]
@@ -390,7 +400,8 @@ class CommaxIoTOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
             kind = CLOUD_KINDS.get(device.get("commaxDevice"))
             if kind not in READABLE_KINDS:
                 continue
-            entity_id = registry.async_get_entity_id("switch", DOMAIN, f"{DOMAIN}_{root_uuid}_switch")
+            domain, suffix = _ENTITY_IDS[kind]
+            entity_id = registry.async_get_entity_id(domain, DOMAIN, f"{DOMAIN}_{root_uuid}_{suffix}")
             state = self.hass.states.get(entity_id) if entity_id else None
             name = state.name if state else device.get("nickname") or root_uuid
             fields[f"{name} ({entity_id or device.get('nickname')})"] = (root_uuid, kind)

@@ -30,8 +30,17 @@ from .const import (
     PLATFORMS,
 )
 from .device import CLOUD_KINDS, overlay_values
-from .local import LocalAnomalyError, LocalBusClient, LocalControlError
-from .rs485 import BusAddress, BusReading, Kind, ProtectedDeviceError
+from .local import LocalAnomalyError, LocalBusClient, LocalControlError, address_label
+from .rs485 import (
+    BusAddress,
+    BusReading,
+    Kind,
+    ProtectedDeviceError,
+    fan_power_command,
+    fan_speed_command,
+    heater_power_command,
+    heater_setpoint_command,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -160,64 +169,86 @@ class CommaxDataUpdateCoordinator(DataUpdateCoordinator):
     def get_device_by_uuid(self, root_uuid: str):
         """UUID로 디바이스 조회. 버스에서 최근에 받은 값이 있으면 그 값을 덮어쓴다."""
         device = (self.data or {}).get(root_uuid)
-        reading = self._local_reading(root_uuid, device)
+        reading = self._local_reading(root_uuid) if device else None
         return overlay_values(device, reading.values) if reading else device
 
     def device_available(self, root_uuid: str) -> bool:
         """클라우드 갱신이 성공했거나 버스 값이 신선하면 사용 가능하다."""
         if self.last_update_success:
             return True
-        return self._local_reading(root_uuid, (self.data or {}).get(root_uuid)) is not None
+        return self._local_reading(root_uuid) is not None
 
-    def _local_reading(self, root_uuid: str, device: dict | None) -> BusReading | None:
-        if device is None or self.local_client is None:
+    def _local_reading(self, root_uuid: str) -> BusReading | None:
+        address = self._local_address(root_uuid)
+        if address is None or self.local_client is None:
             return None
+        return self.local_client.fresh_reading(address)
+
+    def _local_address(self, root_uuid: str) -> BusAddress | None:
+        device = (self.data or {}).get(root_uuid)
         number = self.local_map.get(root_uuid)
-        kind = CLOUD_KINDS.get(device.get("commaxDevice"))
+        kind = CLOUD_KINDS.get(device.get("commaxDevice")) if device else None
         if not number or kind is None:
             return None
-        return self.local_client.fresh_reading(BusAddress(kind, number))
+        return BusAddress(kind, number)
 
     @callback
     def handle_local_reading(self, reading: BusReading) -> None:
         """맵핑된 기기의 버스 값이 바뀌면 엔티티를 바로 갱신한다."""
-        if reading.address.number in self.local_map.values():
+        if any(self._local_address(root_uuid) == reading.address for root_uuid in self.local_map):
             self.async_update_listeners()
 
-    async def async_set_local(self, root_uuid: str, value: str) -> bool:
-        """맵핑된 조명을 버스로 제어한다. 버스로 처리하지 못하면 False 를 돌려 클라우드로 보내게 한다."""
+    async def async_set_local(self, root_uuid: str, sort: str, value: str) -> bool:
+        """맵핑된 기기의 하위 기기 값 하나를 버스로 바꾼다.
+
+        버스로 처리하지 못하면 False 를 돌려 클라우드로 보내게 한다.
+        """
         client = self.local_client
-        device = (self.data or {}).get(root_uuid)
-        number = self.local_map.get(root_uuid)
-        if (
-            client is None
-            or not client.control_enabled
-            or not number
-            or device is None
-            or CLOUD_KINDS.get(device.get("commaxDevice")) is not Kind.LIGHT
-        ):
+        address = self._local_address(root_uuid)
+        if client is None or not client.control_enabled or address is None:
             return False
         try:
-            applied = await client.set_light(number, value == "on")
-        except (LocalControlError, ProtectedDeviceError) as err:
+            if address.kind is Kind.LIGHT and sort == "switchBinary":
+                # 조명 프레임은 켜기 금지 목록을 아는 set_light 가 만든다.
+                applied = await client.set_light(address.number, value == "on")
+            elif (command := _local_command(address, sort, value)) is not None:
+                applied = await client.control(address, *command)
+            else:
+                return False
+        except (LocalControlError, ProtectedDeviceError, ValueError) as err:
             _LOGGER.info("버스로 처리하지 않고 클라우드로 보냅니다: %s", err)
             return False
         except LocalAnomalyError as err:
-            self.handle_local_anomaly(number, err)
+            self.handle_local_anomaly(address_label(address), err)
             return False
         if applied:
             self.async_update_listeners()
         return applied
 
     @callback
-    def handle_local_anomaly(self, number: int, err: LocalAnomalyError) -> None:
-        """버스 명령 중 다른 조명이 바뀌었다. 로컬 제어는 이미 꺼졌고 사용자에게 알린다."""
-        changed = ", ".join(f"{n}번 {old}→{new}" for n, (old, new) in sorted(err.changed.items()))
+    def handle_local_anomaly(self, label: str, err: LocalAnomalyError) -> None:
+        """버스 명령 중 다른 기기가 바뀌었다. 로컬 제어는 이미 꺼졌고 사용자에게 알린다."""
+        changed = ", ".join(f"{name} {old}→{new}" for name, (old, new) in sorted(err.changed.items()))
         persistent_notification.async_create(
             self.hass,
-            f"{number}번 조명을 버스로 제어하는 동안 다른 조명이 바뀌었습니다 ({changed}). "
-            "오동작일 수 있어 로컬 제어를 껐습니다. 벽 스위치를 누른 것이 아니라면 "
+            f"{label}을(를) 버스로 제어하는 동안 다른 기기가 바뀌었습니다 ({changed}). "
+            "오동작일 수 있어 로컬 제어를 껐습니다. 월패드나 벽 스위치를 직접 조작한 것이 아니라면 "
             "통합 옵션에서 로컬 제어를 다시 켜기 전에 원인을 확인하세요.",
             title="COMMAX 로컬 제어 중지",
             notification_id=f"{DOMAIN}_local_anomaly",
         )
+
+
+def _local_command(address: BusAddress, sort: str, value: str) -> tuple[bytes, dict[str, str]] | None:
+    """난방·환기 하위 기기 값 하나를 (버스 프레임, 반영됐을 때 보일 값) 으로 바꾼다. 못 하면 None."""
+    number = address.number
+    if address.kind is Kind.HEATER and sort == "thermostatMode" and value in ("heat", "off"):
+        return heater_power_command(number, value == "heat"), {sort: value}
+    if address.kind is Kind.HEATER and sort == "thermostatSetpoint":
+        celsius = round(float(value))
+        return heater_setpoint_command(number, celsius), {sort: str(celsius)}
+    if address.kind is Kind.FAN and sort == "switchBinary" and value in ("on", "off"):
+        return fan_power_command(number, value == "on"), {sort: value}
+    if address.kind is Kind.FAN and sort == "fanSpeed":
+        return fan_speed_command(number, value), {sort: value}
+    return None

@@ -16,7 +16,11 @@ from custom_components.commax_iot.local import (
     LocalControlError,
 )
 from custom_components.commax_iot.rs485 import (
+    BusAddress,
     BusMonitor,
+    Kind,
+    heater_power_command,
+    heater_setpoint_command,
     FrameSplitter,
     ProtectedDeviceError,
     checksum,
@@ -63,6 +67,8 @@ class FakeBus:
 
     def __init__(self, states: dict[int, int], side_effect: dict[int, int] | None = None) -> None:
         self.states = dict(states)
+        # 난방 1~4: [모드, 현재, 설정]
+        self.heaters = {n: [0x00, 0x23, 0x26] for n in range(1, 5)}
         self.side_effect = side_effect or {}
         self.commands: list[tuple[bytes, bytes | None]] = []  # (받은 프레임, 직전 조회 칸)
         self._last_query: bytes | None = None
@@ -89,6 +95,8 @@ class FakeBus:
             while True:
                 for n in range(1, 16):
                     await self._query(writer, frame(0x30, n), frame(0xB0, self.states[n], n) if n <= 8 else None)
+                for n in range(1, 5):
+                    await self._query(writer, frame(0x02, n), frame(0x82, *self._heater(n)))
                 for n in range(1, 16):
                     for half in (1, 2):
                         answer = frame(0xF9, half, n) if n <= 8 else None
@@ -120,6 +128,14 @@ class FakeBus:
                     for other, other_value in self.side_effect.items():
                         self.states[other] = other_value
                     writer.write(frame(0xB1, value, number))
+                elif item[0] == 0x04:
+                    room, what, value = item[1], item[2], item[3]
+                    self.heaters[room][0 if what == 0x04 else 2] = value
+                    writer.write(frame(0x84, *self._heater(room)))
+
+    def _heater(self, room: int) -> tuple[int, ...]:
+        mode, current, setpoint = self.heaters[room]
+        return (mode, room, current, setpoint)
 
 
 ALL_OFF = {n: 0 for n in range(1, 16)}
@@ -181,7 +197,7 @@ class LocalControlTest(unittest.IsolatedAsyncioTestCase):
                 if anomalies:
                     break
                 await asyncio.sleep(0.02)
-            self.assertEqual(anomalies, [(5, {3: ("on", "off")})])
+            self.assertEqual(anomalies, [("조명 5번", {"조명 3번": ("on", "off")})])
             self.assertFalse(client.control_enabled)
             with self.assertRaises(LocalControlError):
                 await client.set_light(4, True)
@@ -195,6 +211,21 @@ class LocalControlTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(client.control_enabled)
             # 두 번째 명령은 첫 명령 뒤 모든 조명이 다시 조회된 다음에 나갔다.
             self.assertEqual([item[1] for item, _ in bus.commands], [5, 4])
+
+    async def test_heater_setpoint_and_power(self) -> None:
+        async with FakeBus(ALL_OFF) as bus:
+            client = await self.start(bus)
+            room = BusAddress(Kind.HEATER, 2)
+            self.assertTrue(
+                await client.control(room, heater_power_command(2, True), {"thermostatMode": "heat"})
+            )
+            self.assertTrue(
+                await client.control(room, heater_setpoint_command(2, 24), {"thermostatSetpoint": "24"})
+            )
+            self.assertEqual(bus.heaters[2], [0x81, 0x23, 0x24])
+            self.assertEqual(bus.heaters[1], [0x00, 0x23, 0x26])
+            self.assertEqual([item[:4].hex() for item, _ in bus.commands], ["04020481", "04020324"])
+            self.assertTrue(client.control_enabled)
 
     async def test_disabled_control_writes_nothing(self) -> None:
         async with FakeBus(ALL_OFF) as bus:

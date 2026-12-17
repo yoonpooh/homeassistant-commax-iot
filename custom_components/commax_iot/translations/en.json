@@ -39,13 +39,13 @@
       },
       "settings": {
         "title": "Commax IoT Options",
-        "description": "Configure the polling interval and the wallpad RS485 local connection. Use the local connection only if an RS485-to-TCP bridge such as EW11 is wired to the wallpad bus. On save, the bus is monitored for about 10 seconds to check the connection. With bus control on, mapped lights are controlled over the bus first and fall back to the cloud. If another light changes during a command, bus control turns itself off.",
+        "description": "Configure the polling interval and the wallpad RS485 local connection. Use the local connection only if an RS485-to-TCP bridge such as EW11 is wired to the wallpad bus. On save, the bus is monitored for about 10 seconds to check the connection. With bus control on, mapped lights, boilers and the ventilation fan are controlled over the bus first and fall back to the cloud. A fan turned on over the bus shows as manual on the wallpad. If another device changes during a command, bus control turns itself off.",
         "data": {
           "update_interval": "Update Interval (seconds)",
           "local_transport": "Local connection",
           "local_host": "Bridge IP address",
           "local_port": "Bridge TCP port",
-          "local_control": "Control lights over the bus (experimental)",
+          "local_control": "Control lights, boilers and the fan over the bus (experimental)",
           "local_protected_on": "Light numbers never turned on over the bus (e.g. 6, 8)"
         }
       },
@@ -70,7 +70,7 @@
     },
     "abort": {
       "local_not_running": "The local connection is off. Set up the bridge under 'Update interval and local connection' first.",
-      "local_nothing_to_map": "No device can be mapped to a bus number. Only lights are supported for now."
+      "local_nothing_to_map": "No device can be mapped to a bus number. Lights, boilers and the ventilation fan are supported for now."
     }
   },
   "selector": {

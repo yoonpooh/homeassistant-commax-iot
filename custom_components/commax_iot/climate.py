@@ -157,7 +157,7 @@ class CommaxThermostat(CoordinatorEntity, ClimateEntity):
     def available(self) -> bool:
         """디바이스가 사용 가능한지 반환"""
         return (
-            self.coordinator.last_update_success
+            self.coordinator.device_available(self._root_uuid)
             and self._mode_subdevice is not None
             and self._setpoint_subdevice is not None
         )
@@ -238,6 +238,10 @@ class CommaxThermostat(CoordinatorEntity, ClimateEntity):
         await self._send_command(self._mode_subdevice, value)
 
     async def _send_command(self, subdevice: dict, value: str) -> None:
+        if await self.coordinator.async_set_local(self._root_uuid, subdevice.get("sort"), value):
+            self.async_write_ha_state()
+            return
+
         current_device = self.coordinator.get_device_by_uuid(self._root_uuid)
         if not current_device:
             _LOGGER.warning("보일러 %s: 코디네이터에서 디바이스 데이터를 찾을 수 없음", self._nickname)
