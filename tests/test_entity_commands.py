@@ -99,11 +99,11 @@ class EntityCommandTest(unittest.IsolatedAsyncioTestCase):
         await entity.async_set_temperature(hvac_mode="heat", temperature=22.5)
         await entity.async_set_temperature(hvac_mode="off", temperature=18)
         self.assert_commands(
-            send, ("thermostatMode", "heat"), ("thermostatSetpoint", "22.5"),
+            send, ("thermostatMode", "heat"), ("thermostatSetpoint", "23"),
             ("thermostatMode", "off"),
         )
         self.assertEqual(entity.hvac_mode, "off")
-        self.assertEqual(entity.target_temperature, 22.5)
+        self.assertEqual(entity.target_temperature, 23)
 
     async def test_fan_speed_back_is_sent_while_the_device_still_shows_the_old_speed(self):
         # 강풍이 받아들여졌지만 기기(버스)는 아직 약풍이다. 약풍으로 되돌리는 명령을 건너뛰면 안 된다.
@@ -138,3 +138,15 @@ class EntityCommandTest(unittest.IsolatedAsyncioTestCase):
         )
         await entity.async_set_percentage(50)
         self.assert_commands(send, ("fanSpeed", "low"))
+
+    async def test_thermostat_uses_whole_degrees(self):
+        # 보일러는 1도 단위다. 16.5도처럼 보내면 반영 확인이 어긋나 재전송이 되풀이된다.
+        entity, send = self.make_entity(
+            CommaxThermostat,
+            subdevice("thermostatMode", "heat"),
+            subdevice("thermostatSetpoint", "20"),
+        )
+        self.assertEqual(entity._attr_target_temperature_step, 1.0)
+        await entity.async_set_temperature(temperature=16.4)
+        await entity.async_set_temperature(temperature=16.5)
+        self.assert_commands(send, ("thermostatSetpoint", "16"), ("thermostatSetpoint", "17"))
