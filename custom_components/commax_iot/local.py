@@ -434,9 +434,10 @@ class LocalBusClient:
         접수 응답이 없을 때만 다시 보낸다. 나가면서 벽 스위치를 끄는 일이 흔해서, 다른 기기가
         바뀌어도 `control` 처럼 오동작으로 보지 않는다.
         """
+        # 앞 명령을 기다리는 시간도 제한 시간에 넣고, 그사이 연결이 바뀌면 보내지 않는다.
+        deadline = time.monotonic() + ELEVATOR_TIMEOUT
+        writer = self._writer
         async with self._control_lock:
-            deadline = time.monotonic() + ELEVATOR_TIMEOUT
-            writer = self._writer
             first_sent_at: Optional[float] = None
             sends = 0
 

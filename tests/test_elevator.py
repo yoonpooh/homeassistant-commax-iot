@@ -206,6 +206,30 @@ class WaitingTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(self.task, 1)
         self.assertEqual(self.writes, [])
 
+    async def _call_behind_another_command(self, while_waiting) -> None:
+        await self._stop()
+        await self.client._control_lock.acquire()
+        self.task = asyncio.create_task(self.client.call_elevator())
+        await asyncio.sleep(0.01)
+        await while_waiting()
+        self.client._control_lock.release()
+        await asyncio.sleep(0.01)
+        self.feed(IDLE)
+        await self.open_slot()
+        with self.assertRaises(LocalControlError):
+            await asyncio.wait_for(self.task, 1)
+        self.assertEqual(self.writes, [])
+
+    async def test_reconnect_behind_another_command_cancels_the_call(self) -> None:
+        async def reconnect() -> None:
+            self.client._writer = types.SimpleNamespace(write=self.writes.append)
+
+        await self._call_behind_another_command(reconnect)
+
+    async def test_time_behind_another_command_counts(self) -> None:
+        with mock.patch.object(local, "ELEVATOR_TIMEOUT", 0.05):
+            await self._call_behind_another_command(lambda: asyncio.sleep(0.1))
+
     async def test_other_reply_is_not_acceptance(self) -> None:
         await self.open_slot()
         self.feed(frame(0x22, 0x01, 0x40, 0x00))
