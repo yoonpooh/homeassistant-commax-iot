@@ -179,6 +179,33 @@ class WaitingTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(self.task, 1)
         self.assertEqual(self.writes, [CALL])
 
+    async def test_late_acceptance_counts_while_the_switch_is_pressed(self) -> None:
+        with mock.patch.object(local, "ELEVATOR_ACCEPT_SECONDS", 0.2):
+            await self.open_slot()
+            self.feed(bytes.fromhex("A0010100081500BF"))
+            await asyncio.sleep(0.25)
+            self.feed(ACCEPTED)
+            await asyncio.wait_for(self.task, 1)
+        self.assertEqual(self.writes, [CALL])
+
+    async def test_call_does_not_continue_on_a_new_connection(self) -> None:
+        self.client._writer = types.SimpleNamespace(write=self.writes.append)
+        self.feed(IDLE)
+        await self.open_slot()
+        with self.assertRaises(LocalControlError):
+            await asyncio.wait_for(self.task, 1)
+        self.assertEqual(self.writes, [])
+
+    async def test_nothing_is_sent_after_the_time_limit(self) -> None:
+        await self._stop()
+        with mock.patch.object(local, "ELEVATOR_TIMEOUT", 0.05):
+            self.task = asyncio.create_task(self.client.call_elevator())
+            await asyncio.sleep(0.1)
+            await self.open_slot()
+            with self.assertRaises(LocalControlError):
+                await asyncio.wait_for(self.task, 1)
+        self.assertEqual(self.writes, [])
+
     async def test_other_reply_is_not_acceptance(self) -> None:
         await self.open_slot()
         self.feed(frame(0x22, 0x01, 0x40, 0x00))

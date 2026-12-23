@@ -436,24 +436,29 @@ class LocalBusClient:
         """
         async with self._control_lock:
             deadline = time.monotonic() + ELEVATOR_TIMEOUT
+            writer = self._writer
             first_sent_at: Optional[float] = None
             sends = 0
 
             def accepted() -> bool:
                 return first_sent_at is not None and self._elevator_accepted_at > first_sent_at
 
-            while sends < ELEVATOR_MAX_SENDS and time.monotonic() < deadline:
-                if not self.control_enabled or self._writer is None:
+            def ready() -> bool:
+                return self._writer is writer and time.monotonic() < deadline and not accepted()
+
+            while sends < ELEVATOR_MAX_SENDS and ready():
+                if not self.control_enabled or writer is None:
                     raise LocalControlError("로컬 제어가 꺼져 있거나 브리지에 연결되지 않았습니다")
                 state = self._idle_switch()
                 if state is None:
                     await asyncio.sleep(0.05)
                     continue
                 try:
-                    # 쓰기 직전에 다시 본다. 그사이 일괄소등 상태가 바뀌었거나 늦은 접수가 왔으면 보내지 않는다.
+                    # 쓰기 직전에 다시 본다. 그사이 일괄소등 상태가 바뀌었거나, 늦은 접수가 왔거나, 연결이
+                    # 끊겼거나, 시간이 다 됐으면 보내지 않는다.
                     sent_at = await self._send(
                         elevator_call_command(state),
-                        lambda: self._idle_switch() == state and not accepted(),
+                        lambda: self._idle_switch() == state and ready(),
                     )
                 finally:
                     self._cancel_scheduled_send()
@@ -463,9 +468,11 @@ class LocalBusClient:
                     wait_until = sent_at + ELEVATOR_ACCEPT_SECONDS
                     while not accepted() and time.monotonic() < wait_until:
                         await asyncio.sleep(0.05)
-                if accepted():
-                    _LOGGER.info("엘리베이터 호출이 접수됐습니다 (전송 %d회)", sends)
-                    return
+            if accepted():
+                _LOGGER.info("엘리베이터 호출이 접수됐습니다 (전송 %d회)", sends)
+                return
+            if self._writer is not writer:
+                raise LocalControlError("호출하는 사이 브리지 연결이 끊겼습니다")
         if not sends:
             raise LocalControlError("일괄소등 스위치의 최근 상태나 보낼 빈 칸을 찾지 못했습니다")
         raise LocalControlError("월패드가 엘리베이터 호출을 접수하지 않았습니다")
