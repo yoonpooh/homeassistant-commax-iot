@@ -6,8 +6,8 @@ from datetime import timedelta
 
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -31,6 +31,7 @@ from .const import (
     DOMAIN,
     LOCAL_TRANSPORT_TCP,
     PLATFORMS,
+    SERVICE_CALL_ELEVATOR,
 )
 from .device import CLOUD_KINDS, overlay_values
 from .local import LocalAnomalyError, LocalBusClient, LocalControlError, address_label
@@ -55,6 +56,17 @@ FRESHNESS_CHECK_SECONDS = 5
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """통합 구성요소 설정"""
     hass.data.setdefault(DOMAIN, {})
+
+    async def call_elevator(call: ServiceCall) -> None:
+        clients = [data["local_client"] for data in hass.data[DOMAIN].values() if data["local_client"]]
+        if len(clients) != 1:
+            raise HomeAssistantError("엘리베이터를 부르려면 로컬 연결(RS485)을 쓰는 COMMAX 통합이 하나 있어야 합니다")
+        try:
+            await clients[0].call_elevator()
+        except LocalControlError as err:
+            raise HomeAssistantError(f"엘리베이터를 부르지 못했습니다: {err}") from err
+
+    hass.services.async_register(DOMAIN, SERVICE_CALL_ELEVATOR, call_elevator)
     return True
 
 

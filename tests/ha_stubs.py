@@ -81,6 +81,9 @@ def install_homeassistant_stubs() -> None:
     class HomeAssistant:
         pass
 
+    class ServiceCall:
+        pass
+
     class DeviceInfo(dict):
         pass
 
@@ -164,6 +167,7 @@ def install_homeassistant_stubs() -> None:
     const.UnitOfTemperature = UnitOfTemperature
 
     core.HomeAssistant = HomeAssistant
+    core.ServiceCall = ServiceCall
     core.callback = callback
 
     aiohttp_client.async_get_clientsession = async_get_clientsession
@@ -186,6 +190,9 @@ def install_homeassistant_stubs() -> None:
     class ConfigEntryNotReady(Exception):
         pass
 
+    class HomeAssistantError(Exception):
+        pass
+
     class Store:
         def __init__(self, hass, version, key):
             self.key = key
@@ -194,6 +201,7 @@ def install_homeassistant_stubs() -> None:
     entity_registry.async_get = lambda hass: None
     storage.Store = Store
     exceptions.ConfigEntryNotReady = ConfigEntryNotReady
+    exceptions.HomeAssistantError = HomeAssistantError
     helpers.entity_registry = entity_registry
     selector.SelectSelector = SelectSelector
     selector.SelectSelectorConfig = SelectSelectorConfig
