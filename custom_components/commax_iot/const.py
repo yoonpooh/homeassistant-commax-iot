@@ -74,5 +74,8 @@ COMMAND_LATE_RETRY_DELAY = 7  # 초
 COMMAND_SETTLE_SECONDS = 15
 COMMAND_TIMEOUT = 10  # 클라우드 명령 응답을 기다리는 시간 (초). 넘으면 버스로 보낸다
 
+# 서비스
+SERVICE_CALL_ELEVATOR = "call_elevator"
+
 # 플랫폼 목록
 PLATFORMS = ["climate", "switch", "fan", "sensor"]

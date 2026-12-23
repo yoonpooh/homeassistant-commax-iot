@@ -13,6 +13,7 @@ from typing import Callable, Mapping, Optional
 
 from .rs485 import (
     CONTROLLED_SORTS,
+    ELEVATOR_ACCEPTED,
     LIGHT_COMMAND,
     READABLE_KINDS,
     RESPONSE_BIT,
@@ -22,6 +23,9 @@ from .rs485 import (
     FrameSplitter,
     Kind,
     ProtectedDeviceError,
+    elevator_call_command,
+    is_batch_switch,
+    is_idle_batch_switch,
     light_command,
 )
 
@@ -41,6 +45,9 @@ SEND_DELAY = 0.020  # 빈 칸 조회 프레임을 받은 뒤 보내기까지
 SEND_TIMEOUT = 10  # 보낼 빈 칸을 기다리는 최대 시간
 CONFIRM_SECONDS = 9  # 반영 확인. 월패드가 한 바퀴(약 7.5초) 조회하는 동안 기다린다
 MAX_SENDS = 4  # 첫 전송과 재전송 3번
+ELEVATOR_ACCEPT_SECONDS = 3  # 호출 접수 응답을 기다리는 시간. 실측 0.3~0.8초
+ELEVATOR_MAX_SENDS = 3
+ELEVATOR_TIMEOUT = 30  # 스위치 상태와 빈 칸을 기다리는 시간까지 합친 최대 시간
 
 
 class LocalControlError(Exception):
@@ -166,6 +173,9 @@ class LocalBusClient:
         # 빈 칸 조회 뒤 보내기로 예약한 전송. 그사이 다른 프레임이 오면 취소한다.
         self._send_handle: Optional[asyncio.TimerHandle] = None
         self._control_lock = asyncio.Lock()
+        # 일괄소등 스위치의 마지막 평소 상태와 받은 시각. 엘리베이터 호출 프레임을 만들 때 쓴다.
+        self._batch_switch: Optional[tuple[bytes, float]] = None
+        self._elevator_accepted_at = 0.0
         self._watch_task: Optional[asyncio.Task] = None
         # 명령을 돌려준 뒤에 찾은 오동작을 알린다. (명령한 기기 이름, 오류)
         self.on_anomaly: Optional[Callable[[str, "LocalAnomalyError"], None]] = None
@@ -205,6 +215,7 @@ class LocalBusClient:
                 finally:
                     self.connected = False
                     self._writer = None
+                    self._batch_switch = None
                     self._cancel_scheduled_send()
                     await _close(writer)
             await asyncio.sleep(delay)
@@ -227,6 +238,11 @@ class LocalBusClient:
         now = self.last_frame_at = time.monotonic()
         # 빈 칸 조회 뒤 보낼 때까지 아무 프레임도 오지 않아야 한다. 오면 그 칸은 더 이상 비지 않았다.
         self._cancel_scheduled_send()
+        if is_batch_switch(frame):
+            # 버튼을 누르는 중이면 일괄소등 값이 바뀌고 있을 수 있다. 평소 상태가 다시 올 때까지 모른다고 본다.
+            self._batch_switch = (frame, now) if is_idle_batch_switch(frame) else None
+        elif frame == ELEVATOR_ACCEPTED:
+            self._elevator_accepted_at = now
         reading = self.monitor.handle(frame, now)
         if (
             self._outbox is not None
@@ -405,6 +421,62 @@ class LocalBusClient:
         finally:
             if not watching:
                 self._control_lock.release()
+
+    def _idle_switch(self) -> Optional[bytes]:
+        """일괄소등 스위치의 최근 평소 상태. 버튼을 누르는 중이거나 오래됐으면 None."""
+        if self._batch_switch is None or time.monotonic() - self._batch_switch[1] > FRESH_SECONDS:
+            return None
+        return self._batch_switch[0]
+
+    async def call_elevator(self) -> None:
+        """엘리베이터를 부른다. 월패드가 접수하면 돌아오고, 못 부르면 LocalControlError.
+
+        접수 응답이 없을 때만 다시 보낸다. 나가면서 벽 스위치를 끄는 일이 흔해서, 다른 기기가
+        바뀌어도 `control` 처럼 오동작으로 보지 않는다.
+        """
+        # 앞 명령을 기다리는 시간도 제한 시간에 넣고, 그사이 연결이 바뀌면 보내지 않는다.
+        deadline = time.monotonic() + ELEVATOR_TIMEOUT
+        writer = self._writer
+        async with self._control_lock:
+            first_sent_at: Optional[float] = None
+            sends = 0
+
+            def accepted() -> bool:
+                return first_sent_at is not None and self._elevator_accepted_at > first_sent_at
+
+            def ready() -> bool:
+                return self._writer is writer and time.monotonic() < deadline and not accepted()
+
+            while sends < ELEVATOR_MAX_SENDS and ready():
+                if not self.control_enabled or writer is None:
+                    raise LocalControlError("로컬 제어가 꺼져 있거나 브리지에 연결되지 않았습니다")
+                state = self._idle_switch()
+                if state is None:
+                    await asyncio.sleep(0.05)
+                    continue
+                try:
+                    # 쓰기 직전에 다시 본다. 그사이 일괄소등 상태가 바뀌었거나, 늦은 접수가 왔거나, 연결이
+                    # 끊겼거나, 시간이 다 됐으면 보내지 않는다.
+                    sent_at = await self._send(
+                        elevator_call_command(state),
+                        lambda: self._idle_switch() == state and ready(),
+                    )
+                finally:
+                    self._cancel_scheduled_send()
+                if sent_at is not None:
+                    sends += 1
+                    first_sent_at = first_sent_at or sent_at
+                    wait_until = sent_at + ELEVATOR_ACCEPT_SECONDS
+                    while not accepted() and time.monotonic() < wait_until:
+                        await asyncio.sleep(0.05)
+            if accepted():
+                _LOGGER.info("엘리베이터 호출이 접수됐습니다 (전송 %d회)", sends)
+                return
+            if self._writer is not writer:
+                raise LocalControlError("호출하는 사이 브리지 연결이 끊겼습니다")
+        if not sends:
+            raise LocalControlError("일괄소등 스위치의 최근 상태나 보낼 빈 칸을 찾지 못했습니다")
+        raise LocalControlError("월패드가 엘리베이터 호출을 접수하지 않았습니다")
 
     async def _watch_after(
         self, before: dict[BusAddress, dict[str, str]], address: BusAddress, since: float

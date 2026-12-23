@@ -80,5 +80,11 @@
         "tcp": "TCP bridge (EW11, etc.)"
       }
     }
+  },
+  "services": {
+    "call_elevator": {
+      "name": "Call elevator",
+      "description": "Calls the elevator to your floor over the wallpad RS485 bus. Requires the local connection and bus control."
+    }
   }
 }
