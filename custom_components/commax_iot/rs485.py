@@ -17,10 +17,10 @@ LIGHT_COMMAND = 0x31
 HEATER_COMMAND = 0x04
 FAN_COMMAND = 0x78
 # 일괄소등 스위치. 조회 `20 01 01` 에 `A0 [일괄소등] 01 00 [버튼] ...` 로 답하고, 엘리베이터 호출도
-# 이 응답으로 보낸다. 월패드는 호출을 받으면 `22 01 40 ..` 을 보낸다 (2026-12-23 실기 확인).
+# 이 응답으로 보낸다. 월패드는 호출을 받으면 `22 01 40 07` 을 보낸다 (2026-12-23 실기 확인).
 BATCH_SWITCH_STATE = 0xA0
 ELEVATOR_BUTTON = 0x08
-ELEVATOR_ACCEPTED = bytes((0x22, 0x01, 0x40))
+ELEVATOR_ACCEPTED = bytes.fromhex("220140070000006A")
 # 월패드가 100ms 마다 차례로 보내는 정기 조회 명령. 이것만으로 조회 순서와 빈 칸을 배운다.
 # 그 밖의 프레임(20, 47, 48, 24, 25, 제어 31·04·78 등)은 순서와 상관없이 끼어든다.
 POLL_COMMANDS = frozenset({0x30, 0x10, 0x0F, 0x02, 0x77, 0x76, 0x79, 0x7F, 0x7E, 0x60, 0x64})
@@ -116,9 +116,14 @@ def fan_speed_command(number: int, speed: str) -> bytes:
     return _frame(FAN_COMMAND, number, 0x02, codes[speed])
 
 
+def is_batch_switch(frame: bytes) -> bool:
+    """일괄소등 스위치 1번의 상태 응답인지."""
+    return len(frame) == FRAME_LENGTH and frame[0] == BATCH_SWITCH_STATE and frame[2:4] == b"\x01\x00"
+
+
 def is_idle_batch_switch(frame: bytes) -> bool:
     """버튼을 누르지 않은 일괄소등 스위치의 상태 응답인지."""
-    return len(frame) == FRAME_LENGTH and frame[0] == BATCH_SWITCH_STATE and not (frame[4] or frame[6])
+    return is_batch_switch(frame) and not (frame[4] or frame[6])
 
 
 def elevator_call_command(switch_state: bytes) -> bytes:
